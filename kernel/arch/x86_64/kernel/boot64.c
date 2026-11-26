@@ -26,6 +26,7 @@
 #include "haku64.h"
 #include "haku/abi.h"
 #include "haku_module.h"
+#include "net.h"
 #include "procfs64.h"
 #include "vfs64.h"
 
@@ -1924,6 +1925,10 @@ void kernel64_main(void) {
     if (!test_module_fs()) k64_fail("module filesystem self-test");
     if (!test_libc64()) k64_fail("x86-64 user library self-test");
     if (!test_ap_user64()) k64_fail("ring-3 task on an AP self-test");
+    /* The shared IPv4 stack needs no NIC to prove itself: its loopback
+     * interface carries ICMP echo, UDP and TCP entirely inside the kernel. */
+    if (!net_self_test()) k64_fail("loopback network self-test");
+    k64_puts("HAKU64-NET-OK: ICMP echo, UDP datagram and TCP stream on lo\r\n");
     if (!test_module_fs_release())
         k64_fail("module filesystem unload self-test");
     if (!test_disk_note()) k64_fail("FAT12 disk write self-test");

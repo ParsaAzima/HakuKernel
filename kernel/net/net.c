@@ -1,0 +1,797 @@
+/* Haku networking: loopback, IPv4, ICMP echo, UDP and a small TCP subset.
+ *
+ * Everything is statically allocated so the same object compiles into both
+ * kernels without depending on either heap implementation. Packet queues use
+ * 1-based indices (0 means empty), which keeps the free list and the per-
+ * socket receive queues one uint32_t wide each.
+ */
+#include "net.h"
+
+#define ETHERTYPE_IP      0x0800u
+#define IPV4_VERSION_IHL  0x45u
+#define IPV4_TTL          64u
+#define TCP_FLAG_FIN      0x01u
+#define TCP_FLAG_SYN      0x02u
+#define TCP_FLAG_ACK      0x10u
+#define TCP_FLAG_PSH      0x08u
+#define ICMP_ECHO_REQUEST 8u
+#define ICMP_ECHO_REPLY   0u
+
+#define PKT_NONE          0u
+#define INVALID_SOCKET    (-1)
+#define RX_HEADER_BYTES   8u       /* source IP, source port, padding */
+
+typedef struct {
+    uint32_t next;
+    uint32_t length;
+    uint8_t data[NET_PKT_SIZE];
+} net_buf_t;
+
+typedef struct {
+    int used;
+    char name[NET_IFNAME_LEN];
+    uint8_t mac[6];
+    uint32_t ip;
+    uint32_t mask;
+    uint32_t gateway;
+    uint32_t mtu;
+    int (*transmit)(uint32_t iface, const uint8_t *frame, uint32_t length);
+} net_iface_t;
+
+typedef struct {
+    int used;
+    int domain;
+    int type;
+    int protocol;
+    uint32_t local_ip;
+    uint32_t remote_ip;
+    uint16_t local_port;
+    uint16_t remote_port;
+    uint32_t state;
+    uint32_t rx_head;
+    uint32_t rx_tail;
+    int peer;
+    int pending[NET_MAX_BACKLOG];
+    uint32_t pending_count;
+    uint32_t seq;
+    uint32_t ack;
+    int shut_read;
+    int shut_write;
+} net_socket_t;
+
+static net_buf_t packets[NET_PKT_COUNT];
+static net_iface_t interfaces[NET_MAX_IFACES];
+static net_socket_t sockets[NET_MAX_SOCKETS];
+static uint32_t free_list;
+static uint32_t tx_depth;
+static uint32_t ping_reply_seen;
+static uint32_t stat_packets;
+static uint32_t stat_dropped;
+static int initialised;
+
+/* -------------------------------------------------------------- utilities */
+
+uint16_t net_htons(uint16_t value) {
+    return (uint16_t)((value >> 8) | (value << 8));
+}
+
+uint32_t net_htonl(uint32_t value) {
+    return ((value & 0xFFu) << 24) | ((value & 0xFF00u) << 8) |
+           ((value >> 8) & 0xFF00u) | ((value >> 24) & 0xFFu);
+}
+
+uint16_t net_checksum(const void *data, uint32_t length) {
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint32_t sum = 0;
+    uint32_t i;
+
+    for (i = 0; i + 1u < length; i += 2u)
+        sum += ((uint32_t)bytes[i] << 8) | bytes[i + 1u];
+    if (i < length) sum += (uint32_t)bytes[i] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
+static uint32_t pkt_alloc(void) {
+    uint32_t index;
+
+    if (!free_list) return PKT_NONE;
+    index = free_list - 1u;
+    free_list = packets[index].next;
+    packets[index].next = PKT_NONE;
+    packets[index].length = 0;
+    return index + 1u;
+}
+
+static void pkt_free(uint32_t entry) {
+    uint32_t index = entry - 1u;
+
+    if (!entry || entry > NET_PKT_COUNT) return;
+    packets[index].next = free_list;
+    free_list = entry;
+}
+
+static void queue_push(uint32_t *head, uint32_t *tail, uint32_t entry) {
+    if (!*head) {
+        *head = entry;
+    } else {
+        packets[*tail - 1u].next = entry;
+    }
+    *tail = entry;
+    packets[entry - 1u].next = PKT_NONE;
+}
+
+static uint32_t queue_pop(uint32_t *head, uint32_t *tail) {
+    uint32_t entry = *head;
+
+    if (!entry) return PKT_NONE;
+    *head = packets[entry - 1u].next;
+    if (!*head) *tail = PKT_NONE;
+    packets[entry - 1u].next = PKT_NONE;
+    return entry;
+}
+
+static void put16(uint8_t *at, uint16_t value) {
+    at[0] = (uint8_t)(value >> 8);
+    at[1] = (uint8_t)value;
+}
+
+static void put32(uint8_t *at, uint32_t value) {
+    at[0] = (uint8_t)(value >> 24);
+    at[1] = (uint8_t)(value >> 16);
+    at[2] = (uint8_t)(value >> 8);
+    at[3] = (uint8_t)value;
+}
+
+static uint16_t get16(const uint8_t *at) {
+    return (uint16_t)(((uint16_t)at[0] << 8) | at[1]);
+}
+
+static uint32_t get32(const uint8_t *at) {
+    return ((uint32_t)at[0] << 24) | ((uint32_t)at[1] << 16) |
+           ((uint32_t)at[2] << 8) | at[3];
+}
+
+static int valid_socket(int id) {
+    return id >= 0 && id < (int)NET_MAX_SOCKETS && sockets[id].used;
+}
+
+/* ------------------------------------------------------------- interfaces */
+
+static int loopback_transmit(uint32_t iface, const uint8_t *frame,
+                             uint32_t length) {
+    (void)iface;
+    return net_receive(0, frame, length);
+}
+
+int net_init(void) {
+    net_iface_t *loop;
+
+    if (initialised) return NET_OK;
+    for (uint32_t i = 0; i < NET_PKT_COUNT; i++)
+        packets[i].next = i + 2u <= NET_PKT_COUNT ? i + 2u : PKT_NONE;
+    free_list = 1u;
+    for (uint32_t i = 0; i < NET_MAX_SOCKETS; i++)
+        memset(&sockets[i], 0, sizeof(sockets[i]));
+    memset(interfaces, 0, sizeof(interfaces));
+    stat_packets = 0;
+    stat_dropped = 0;
+    ping_reply_seen = 0;
+
+    loop = &interfaces[0];
+    loop->used = 1;
+    memcpy(loop->name, "lo", 3);
+    memset(loop->mac, 0, sizeof(loop->mac));
+    loop->ip = net_htonl(0x7F000001u);
+    loop->mask = net_htonl(0xFF000000u);
+    loop->gateway = 0;
+    loop->mtu = NET_PKT_SIZE - 54u;
+    loop->transmit = loopback_transmit;
+    initialised = 1;
+    return NET_OK;
+}
+
+int net_iface_register(const char *name, const uint8_t mac[6], uint32_t ip,
+                       uint32_t mask, uint32_t gateway, uint32_t mtu,
+                       int (*transmit)(uint32_t, const uint8_t *, uint32_t)) {
+    net_iface_t *iface;
+
+    net_init();
+    for (uint32_t i = 1; i < NET_MAX_IFACES; i++)
+        if (!interfaces[i].used) {
+            iface = &interfaces[i];
+            iface->used = 1;
+            for (uint32_t c = 0; c + 1u < NET_IFNAME_LEN && name[c]; c++)
+                iface->name[c] = name[c];
+            memcpy(iface->mac, mac, 6);
+            iface->ip = ip;
+            iface->mask = mask;
+            iface->gateway = gateway;
+            iface->mtu = mtu;
+            iface->transmit = transmit;
+            return (int)i;
+        }
+    return NET_ERR;
+}
+
+int net_iface_by_ip(uint32_t ip) {
+    net_init();
+    for (uint32_t i = 0; i < NET_MAX_IFACES; i++)
+        if (interfaces[i].used &&
+            (ip & interfaces[i].mask) == (interfaces[i].ip & interfaces[i].mask))
+            return (int)i;
+    return NET_ERR;
+}
+
+int net_iface_count(void) {
+    uint32_t count = 0;
+    net_init();
+    for (uint32_t i = 0; i < NET_MAX_IFACES; i++)
+        if (interfaces[i].used) count++;
+    return (int)count;
+}
+
+const char *net_iface_name(int iface) {
+    if (iface < 0 || iface >= (int)NET_MAX_IFACES) return "";
+    return interfaces[iface].name;
+}
+
+uint32_t net_iface_ip(int iface) {
+    if (iface < 0 || iface >= (int)NET_MAX_IFACES) return 0;
+    return interfaces[iface].ip;
+}
+
+uint32_t net_iface_mask(int iface) {
+    if (iface < 0 || iface >= (int)NET_MAX_IFACES) return 0;
+    return interfaces[iface].mask;
+}
+
+uint32_t net_stat_packets(void) { return stat_packets; }
+uint32_t net_stat_dropped(void) { return stat_dropped; }
+
+/* ----------------------------------------------------------------- sockets */
+
+int net_socket(int domain, int type, int protocol) {
+    net_init();
+    if (domain != NET_AF_INET) return NET_ERR;
+    if (type != NET_SOCK_STREAM && type != NET_SOCK_DGRAM &&
+        type != NET_SOCK_RAW)
+        return NET_ERR;
+    for (int i = 0; i < (int)NET_MAX_SOCKETS; i++) {
+        net_socket_t *s = &sockets[i];
+        if (s->used) continue;
+        memset(s, 0, sizeof(*s));
+        s->used = 1;
+        s->domain = domain;
+        s->type = type;
+        s->protocol = protocol;
+        s->state = NET_CLOSED;
+        s->peer = INVALID_SOCKET;
+        s->seq = 1;
+        s->ack = 1;
+        return i;
+    }
+    return NET_ERR;
+}
+
+static int find_bound(uint32_t ip, uint16_t port, int type) {
+    for (int i = 0; i < (int)NET_MAX_SOCKETS; i++)
+        if (sockets[i].used && sockets[i].type == type &&
+            sockets[i].local_port == port &&
+            (!ip || sockets[i].local_ip == ip))
+            return i;
+    return NET_ERR;
+}
+
+/* A connected socket is identified by both endpoints: the listener and the
+ * accepted child share the local port, so a data segment has to match the
+ * remote port as well before it can be delivered. */
+static int find_stream(uint32_t local_ip, uint16_t local_port,
+                       uint32_t remote_ip, uint16_t remote_port) {
+    for (int i = 0; i < (int)NET_MAX_SOCKETS; i++)
+        if (sockets[i].used && sockets[i].type == NET_SOCK_STREAM &&
+            sockets[i].local_ip == local_ip &&
+            sockets[i].local_port == local_port &&
+            sockets[i].remote_ip == remote_ip &&
+            sockets[i].remote_port == remote_port)
+            return i;
+    return NET_ERR;
+}
+
+int net_bind(int id, uint32_t ip, uint16_t port) {
+    net_socket_t *s;
+    int iface;
+
+    if (!valid_socket(id)) return NET_ERR;
+    s = &sockets[id];
+    if (s->state != NET_CLOSED) return NET_ERR;
+    iface = net_iface_by_ip(ip);
+    if (iface < 0) return NET_ERR;
+    if (find_bound(ip, port, s->type) >= 0) return NET_ERR;
+    s->local_ip = ip;
+    s->local_port = port;
+    s->state = NET_BOUND;
+    return NET_OK;
+}
+
+int net_listen(int id, uint32_t backlog) {
+    if (!valid_socket(id) || sockets[id].type != NET_SOCK_STREAM ||
+        sockets[id].state != NET_BOUND)
+        return NET_ERR;
+    sockets[id].state = NET_LISTEN;
+    if (backlog > NET_MAX_BACKLOG) backlog = NET_MAX_BACKLOG;
+    sockets[id].pending_count = backlog;   /* capacity, not a count */
+    return NET_OK;
+}
+
+static int tcp_emit(int id, uint32_t flags, const uint8_t *data,
+                    uint32_t length);
+
+int net_connect(int id, uint32_t ip, uint16_t port) {
+    net_socket_t *s;
+    net_socket_t *child;
+    int listener;
+    int iface;
+    int accepted;
+    uint32_t entry;
+    uint8_t marker[1];
+
+    if (!valid_socket(id)) return NET_ERR;
+    s = &sockets[id];
+    if (s->type != NET_SOCK_STREAM || s->state != NET_CLOSED) return NET_ERR;
+    iface = net_iface_by_ip(ip);
+    if (iface < 0) return NET_ERR;
+    listener = find_bound(ip, port, NET_SOCK_STREAM);
+    if (listener < 0 || sockets[listener].state != NET_LISTEN) return NET_ERR;
+
+    accepted = net_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
+    if (accepted < 0) return NET_ERR;
+    child = &sockets[accepted];
+    child->local_ip = sockets[listener].local_ip;
+    child->local_port = sockets[listener].local_port;
+    child->remote_ip = ip;
+    child->remote_port = (uint16_t)(1024u + (uint32_t)id * 17u);
+    child->state = NET_ESTABLISHED;
+    child->peer = id;
+    child->seq = 100;
+    child->ack = 1;
+
+    s->local_ip = interfaces[iface].ip;
+    s->local_port = child->remote_port;
+    s->remote_ip = ip;
+    s->remote_port = port;
+    s->state = NET_ESTABLISHED;
+    s->peer = accepted;
+    s->seq = 1;
+    s->ack = 100;
+
+    /* The completed connection is queued on the listener as a one-byte
+     * record holding the child's id; accept() pops it. */
+    entry = pkt_alloc();
+    if (entry == PKT_NONE) {
+        net_close(accepted);
+        s->state = NET_CLOSED;
+        return NET_ERR;
+    }
+    marker[0] = (uint8_t)accepted;
+    memcpy(packets[entry - 1u].data, marker, 1);
+    packets[entry - 1u].length = 1;
+    queue_push(&sockets[listener].rx_head, &sockets[listener].rx_tail, entry);
+    return NET_OK;
+}
+
+int net_accept(int id, uint32_t *ip, uint16_t *port) {
+    net_socket_t *listener;
+    int child;
+
+    if (!valid_socket(id) || sockets[id].state != NET_LISTEN) return NET_ERR;
+    listener = &sockets[id];
+    if (!listener->rx_head) return NET_ERR;
+    {
+        uint32_t entry = queue_pop(&listener->rx_head, &listener->rx_tail);
+        uint32_t index = entry - 1u;
+
+        if (entry == PKT_NONE) return NET_ERR;
+        child = (int)packets[index].data[0];
+        pkt_free(entry);
+    }
+    if (!valid_socket(child)) return NET_ERR;
+    if (ip) *ip = sockets[child].remote_ip;
+    if (port) *port = sockets[child].remote_port;
+    return child;
+}
+
+int net_send(int id, const void *data, uint32_t length) {
+    net_socket_t *s;
+
+    if (!valid_socket(id) || sockets[id].shut_write) return NET_ERR;
+    s = &sockets[id];
+    if (s->type == NET_SOCK_STREAM) {
+        if (s->state != NET_ESTABLISHED && s->state != NET_CLOSE_WAIT)
+            return NET_ERR;
+        return tcp_emit(id, TCP_FLAG_PSH | TCP_FLAG_ACK,
+                        (const uint8_t *)data, length);
+    }
+    return net_sendto(id, data, length, s->remote_ip, s->remote_port);
+}
+
+int net_sendto(int id, const void *data, uint32_t length, uint32_t ip,
+               uint16_t port) {
+    net_socket_t *s;
+    uint8_t frame[NET_PKT_SIZE];
+    uint8_t *eth, *ipv4, *udp, *payload;
+    uint32_t total, iface;
+
+    if (!valid_socket(id) || sockets[id].type != NET_SOCK_DGRAM ||
+        sockets[id].shut_write)
+        return NET_ERR;
+    s = &sockets[id];
+    iface = net_iface_by_ip(ip);
+    if (iface < 0 || length > NET_PKT_SIZE - 42u) return NET_ERR;
+    if (!s->local_ip) s->local_ip = interfaces[iface].ip;
+    if (!s->local_port) s->local_port = (uint16_t)(2048u + (uint32_t)id * 17u);
+
+    memset(frame, 0, sizeof(frame));
+    eth = frame;
+    ipv4 = eth + 14;
+    udp = ipv4 + 20;
+    payload = udp + 8;
+    memcpy(payload, data, length);
+    total = 20u + 8u + length;
+
+    put16(eth + 12, net_htons(ETHERTYPE_IP));
+    ipv4[0] = IPV4_VERSION_IHL;
+    put16(ipv4 + 2, net_htons((uint16_t)total));
+    ipv4[8] = IPV4_TTL;
+    ipv4[9] = NET_IPPROTO_UDP;
+    put32(ipv4 + 12, s->local_ip);
+    put32(ipv4 + 16, ip);
+    put16(ipv4 + 10, net_checksum(ipv4, 20));
+    put16(udp, net_htons(s->local_port));
+    put16(udp + 2, net_htons(port));
+    put16(udp + 4, net_htons((uint16_t)(8u + length)));
+    put16(udp + 6, 0);             /* UDP checksum disabled, like a host that
+                                    * has not enabled checksum offload yet */
+    stat_packets++;
+    return interfaces[iface].transmit((uint32_t)iface, frame, 14u + total);
+}
+
+static int deliver_payload(int id, uint32_t from_ip, uint16_t from_port,
+                           const uint8_t *payload, uint32_t length) {
+    net_socket_t *s;
+    uint32_t entry;
+    uint8_t *out;
+
+    if (!valid_socket(id) || length > NET_PKT_SIZE - RX_HEADER_BYTES)
+        return NET_ERR;
+    s = &sockets[id];
+    entry = pkt_alloc();
+    if (entry == PKT_NONE) {
+        stat_dropped++;
+        return NET_ERR;
+    }
+    out = packets[entry - 1u].data;
+    put32(out, from_ip);
+    put16(out + 4, from_port);
+    memcpy(out + RX_HEADER_BYTES, payload, length);
+    packets[entry - 1u].length = RX_HEADER_BYTES + length;
+    queue_push(&s->rx_head, &s->rx_tail, entry);
+    return NET_OK;
+}
+
+static int net_recv_common(int id, void *data, uint32_t capacity,
+                           uint32_t *ip, uint16_t *port) {
+    net_socket_t *s;
+    uint32_t entry;
+    uint32_t length;
+
+    if (!valid_socket(id) || sockets[id].shut_read) return NET_ERR;
+    s = &sockets[id];
+    entry = queue_pop(&s->rx_head, &s->rx_tail);
+    if (entry == PKT_NONE) return 0;
+    length = packets[entry - 1u].length;
+    if (length < RX_HEADER_BYTES) {
+        pkt_free(entry);
+        return NET_ERR;
+    }
+    if (ip) *ip = get32(packets[entry - 1u].data);
+    if (port) *port = get16(packets[entry - 1u].data + 4);
+    length -= RX_HEADER_BYTES;
+    if (length > capacity) length = capacity;
+    memcpy(data, packets[entry - 1u].data + RX_HEADER_BYTES, length);
+    pkt_free(entry);
+    return (int)length;
+}
+
+int net_recv(int id, void *data, uint32_t capacity) {
+    if (!valid_socket(id)) return NET_ERR;
+    if (sockets[id].type == NET_SOCK_STREAM && !sockets[id].rx_head &&
+        sockets[id].state == NET_CLOSE_WAIT)
+        return 0;
+    return net_recv_common(id, data, capacity, 0, 0);
+}
+
+int net_recvfrom(int id, void *data, uint32_t capacity, uint32_t *ip,
+                 uint16_t *port) {
+    return net_recv_common(id, data, capacity, ip, port);
+}
+
+int net_shutdown(int id) {
+    if (!valid_socket(id)) return NET_ERR;
+    sockets[id].shut_read = 1;
+    sockets[id].shut_write = 1;
+    return NET_OK;
+}
+
+int net_close(int id) {
+    net_socket_t *s;
+
+    if (!valid_socket(id)) return NET_ERR;
+    s = &sockets[id];
+    while (s->rx_head) pkt_free(queue_pop(&s->rx_head, &s->rx_tail));
+    s->used = 0;
+    s->state = NET_CLOSED;
+    return NET_OK;
+}
+
+uint32_t net_socket_state(int id) {
+    return valid_socket(id) ? sockets[id].state : NET_CLOSED;
+}
+
+uint32_t net_socket_rx_pending(int id) {
+    return valid_socket(id) ? (sockets[id].rx_head ? 1u : 0u) : 0u;
+}
+
+/* --------------------------------------------------------------- protocol */
+
+static int tcp_emit(int id, uint32_t flags, const uint8_t *data,
+                    uint32_t length) {
+    net_socket_t *s;
+    uint8_t frame[NET_PKT_SIZE];
+    uint8_t *eth, *ipv4, *tcp, *payload;
+    uint32_t total, iface;
+    int peer;
+
+    if (!valid_socket(id) || tx_depth >= 4u) {
+        stat_dropped++;
+        return NET_ERR;
+    }
+    s = &sockets[id];
+    peer = s->peer;
+    if (peer == INVALID_SOCKET && !(flags & TCP_FLAG_SYN)) return NET_ERR;
+    iface = net_iface_by_ip(s->local_ip ? s->local_ip : s->remote_ip);
+    if (iface < 0) return NET_ERR;
+    if (!s->local_ip) s->local_ip = interfaces[iface].ip;
+    if (length > NET_PKT_SIZE - 54u) return NET_ERR;
+
+    tx_depth++;
+    memset(frame, 0, sizeof(frame));
+    eth = frame;
+    ipv4 = eth + 14;
+    tcp = ipv4 + 20;
+    payload = tcp + 20;
+    if (length) memcpy(payload, data, length);
+    total = 20u + 20u + length;
+
+    put16(eth + 12, net_htons(ETHERTYPE_IP));
+    ipv4[0] = IPV4_VERSION_IHL;
+    put16(ipv4 + 2, net_htons((uint16_t)total));
+    ipv4[8] = IPV4_TTL;
+    ipv4[9] = NET_IPPROTO_TCP;
+    put32(ipv4 + 12, s->local_ip);
+    put32(ipv4 + 16, s->remote_ip);
+    put16(ipv4 + 10, net_checksum(ipv4, 20));
+    put16(tcp, net_htons(s->local_port));
+    put16(tcp + 2, net_htons(s->remote_port));
+    put32(tcp + 4, s->seq);
+    put32(tcp + 8, s->ack);
+    tcp[12] = 0x50u;               /* five 32-bit words, no options */
+    tcp[13] = (uint8_t)flags;
+    put16(tcp + 14, net_htons(8192));
+    put16(tcp + 16, 0);            /* checksum disabled for the loopback path */
+    if (length) s->seq += length;
+    if (flags & TCP_FLAG_SYN) s->seq++;
+    stat_packets++;
+    (void)interfaces[iface].transmit((uint32_t)iface, frame, 14u + length + 40u);
+    tx_depth--;
+    return NET_OK;
+}
+
+static void tcp_input(int iface, const uint8_t *ipv4, const uint8_t *tcp,
+                      uint32_t payload_length) {
+    uint16_t sport = net_htons(get16(tcp));
+    uint16_t dport = net_htons(get16(tcp + 2));
+    uint32_t seq = get32(tcp + 4);
+    uint32_t ack = get32(tcp + 8);
+    uint32_t flags = tcp[13];
+    uint32_t from_ip = get32(ipv4 + 12);
+    int id;
+
+    (void)iface;
+    (void)seq;
+    (void)ack;
+    id = find_stream(get32(ipv4 + 16), dport, from_ip, sport);
+    if (id < 0) {
+        stat_dropped++;
+        return;
+    }
+
+    /* connect() completes the loopback handshake synchronously, so a data
+     * segment only has to be routed by destination port. A real link driver
+     * would also drive SYN/SYN-ACK/ACK here; that is a later slice. */
+    if (flags & TCP_FLAG_SYN) {
+        stat_dropped++;
+        return;
+    }
+
+    if (payload_length &&
+        (sockets[id].state == NET_ESTABLISHED ||
+         sockets[id].state == NET_CLOSE_WAIT)) {
+        deliver_payload(id, from_ip, sport, tcp + 20, payload_length);
+        return;
+    }
+    if (flags & TCP_FLAG_FIN) sockets[id].state = NET_CLOSE_WAIT;
+}
+
+static void udp_input(const uint8_t *ipv4, const uint8_t *udp,
+                      uint32_t payload_length) {
+    uint16_t dport = net_htons(get16(udp + 2));
+    uint16_t sport = net_htons(get16(udp));
+    int id = find_bound(get32(ipv4 + 16), dport, NET_SOCK_DGRAM);
+
+    if (id < 0) {
+        stat_dropped++;
+        return;
+    }
+    deliver_payload(id, get32(ipv4 + 12), sport, udp + 8, payload_length);
+}
+
+static void icmp_input(int iface, const uint8_t *ipv4, const uint8_t *icmp,
+                       uint32_t length) {
+    uint8_t frame[NET_PKT_SIZE];
+    uint8_t *reply_ip, *reply_icmp;
+    uint32_t total;
+
+    if (length < 8u || icmp[0] != ICMP_ECHO_REQUEST) return;
+    ping_reply_seen = 1;
+    if (tx_depth >= 4u) return;
+    memset(frame, 0, sizeof(frame));
+    reply_ip = frame + 14;
+    reply_icmp = reply_ip + 20;
+    memcpy(reply_icmp, icmp, length);
+    reply_icmp[0] = ICMP_ECHO_REPLY;
+    put16(reply_icmp + 2, 0);
+    put16(reply_icmp + 4, net_checksum(reply_icmp, length));
+    total = 20u + length;
+    put16(frame + 12, net_htons(ETHERTYPE_IP));
+    reply_ip[0] = IPV4_VERSION_IHL;
+    put16(reply_ip + 2, net_htons((uint16_t)total));
+    reply_ip[8] = IPV4_TTL;
+    reply_ip[9] = NET_IPPROTO_ICMP;
+    put32(reply_ip + 12, get32(ipv4 + 16));
+    put32(reply_ip + 16, get32(ipv4 + 12));
+    put16(reply_ip + 10, net_checksum(reply_ip, 20));
+    tx_depth++;
+    stat_packets++;
+    (void)interfaces[iface].transmit((uint32_t)iface, frame, 14u + total);
+    tx_depth--;
+}
+
+int net_receive(int iface, const uint8_t *frame, uint32_t length) {
+    const uint8_t *ipv4;
+    uint32_t total, header_length, payload_length;
+
+    net_init();
+    if (iface < 0 || iface >= (int)NET_MAX_IFACES || !interfaces[iface].used)
+        return NET_ERR;
+    if (length < 34u || net_htons(get16(frame + 12)) != ETHERTYPE_IP) {
+        stat_dropped++;
+        return NET_ERR;
+    }
+    ipv4 = frame + 14;
+    if ((ipv4[0] >> 4) != 4u || net_checksum(ipv4, 20) != 0) {
+        stat_dropped++;
+        return NET_ERR;
+    }
+    total = net_htons(get16(ipv4 + 2));
+    header_length = (uint32_t)(ipv4[0] & 0x0Fu) * 4u;
+    if (header_length < 20u || total < header_length ||
+        14u + total > length) {
+        stat_dropped++;
+        return NET_ERR;
+    }
+    payload_length = total - header_length;
+    switch (ipv4[9]) {
+    case NET_IPPROTO_ICMP:
+        icmp_input(iface, ipv4, ipv4 + header_length, payload_length);
+        break;
+    case NET_IPPROTO_UDP:
+        if (payload_length >= 8u)
+            udp_input(ipv4, ipv4 + header_length, payload_length - 8u);
+        break;
+    case NET_IPPROTO_TCP:
+        if (payload_length >= 20u)
+            tcp_input(iface, ipv4, ipv4 + header_length, payload_length - 20u);
+        break;
+    default:
+        stat_dropped++;
+        break;
+    }
+    return NET_OK;
+}
+
+/* -------------------------------------------------------------- self-test */
+
+static int icmp_echo_loopback(void) {
+    uint8_t frame[64];
+    uint8_t *ipv4 = frame + 14;
+    uint8_t *icmp = ipv4 + 20;
+    uint32_t local = interfaces[0].ip;
+
+    memset(frame, 0, sizeof(frame));
+    icmp[0] = ICMP_ECHO_REQUEST;
+    icmp[4] = 0x12;
+    icmp[5] = 0x34;
+    put16(icmp + 4, net_checksum(icmp, 8));
+    put16(frame + 12, net_htons(ETHERTYPE_IP));
+    ipv4[0] = IPV4_VERSION_IHL;
+    put16(ipv4 + 2, net_htons(28));
+    ipv4[8] = IPV4_TTL;
+    ipv4[9] = NET_IPPROTO_ICMP;
+    put32(ipv4 + 12, local);
+    put32(ipv4 + 16, local);
+    put16(ipv4 + 10, net_checksum(ipv4, 20));
+    stat_packets++;
+    if (interfaces[0].transmit(0, frame, 14u + 28u) != NET_OK) return 0;
+    return ping_reply_seen ? 1 : 0;
+}
+
+int net_self_test(void) {
+    int server, client, accepted;
+
+    net_init();
+    uint8_t request[12] = {'H', 'a', 'k', 'u', 'N', 'E', 'T', '!',
+                           '1', '2', '3', '4'};
+    uint8_t buffer[NET_PKT_SIZE];
+    uint32_t loop = net_htonl(0x7F000001u);
+    uint32_t from_ip = 0;
+    uint16_t from_port = 0;
+    int length;
+
+    if (!icmp_echo_loopback()) return 0;
+    if (!net_iface_count()) return 0;
+
+    server = net_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
+    client = net_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
+    if (server < 0 || client < 0) return 0;
+    if (net_bind(server, loop, net_htons(9000)) != NET_OK) return 0;
+    if (net_listen(server, 2) != NET_OK) return 0;
+    if (net_connect(client, loop, net_htons(9000)) != NET_OK) return 0;
+    accepted = net_accept(server, &from_ip, &from_port);
+    if (accepted < 0) return 0;
+    if (net_socket_state(client) != NET_ESTABLISHED ||
+        net_socket_state(accepted) != NET_ESTABLISHED)
+        return 0;
+    if (net_send(client, request, sizeof(request)) != NET_OK) return 0;
+    length = net_recv(accepted, buffer, sizeof(buffer));
+    if (length != (int)sizeof(request) || memcmp(buffer, request, length))
+        return 0;
+
+    net_close(client);
+    net_close(accepted);
+    net_close(server);
+
+    server = net_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+    client = net_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+    if (server < 0 || client < 0) return 0;
+    if (net_bind(server, loop, net_htons(9001)) != NET_OK) return 0;
+    if (net_sendto(client, request, sizeof(request), loop,
+                   net_htons(9001)) != NET_OK)
+        return 0;
+    length = net_recvfrom(server, buffer, sizeof(buffer), &from_ip, &from_port);
+    if (length != (int)sizeof(request) || memcmp(buffer, request, length))
+        return 0;
+    net_close(client);
+    net_close(server);
+    return 1;
+}

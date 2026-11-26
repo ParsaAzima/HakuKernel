@@ -19,6 +19,7 @@
 #include "pic.h"
 #include "pit.h"
 #include "gdt.h"
+#include "net.h"
 #include "smp.h"
 #include "terminal.h"
 #include "usermode.h"
@@ -185,6 +186,13 @@ void kernel_main(void) {
      * first time the syscall layer's bookkeeping runs on more than the BSP. */
     if (!usermode_ap_probe())
         panic("AP-FAIL: ring-3 task on an application processor");
+
+    /* The loopback interface runs the same IPv4/ICMP/UDP/TCP code a device
+     * driver will use; no NIC or IRQ is needed to prove the stack itself. */
+    if (!net_self_test())
+        panic("NET-FAIL: loopback self-test failed");
+    klog_log(KLOG_INFO,
+             "NET-LOOPBACK-OK: ICMP echo, UDP datagram and TCP stream on lo\n");
 
     klog_log(KLOG_INFO, "input: press one key for the read() test...\n");
     usermode_run();

@@ -677,7 +677,8 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
                     os.path.join(ROOT, "include"),
                     os.path.join(ROOT, "kernel", "module"),
                     os.path.join(ROOT, "kernel", "drivers"),
-                    os.path.join(ROOT, "kernel", "fs", "fat12")]
+                    os.path.join(ROOT, "kernel", "fs", "fat12"),
+                    os.path.join(ROOT, "kernel", "net")]
     sources = sorted(glob.glob(os.path.join(arch64, "**", "*.c"),
                                recursive=True))
     sources += [os.path.join(ROOT, "kernel", "drivers", "ata.c"),
@@ -690,7 +691,8 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 os.path.join(ROOT, "kernel", "drivers", "vga_text.c"),
                 os.path.join(ROOT, "kernel", "drivers", "fbcon.c"),
                 os.path.join(ROOT, "kernel", "drivers", "font_terminus.c"),
-                os.path.join(ROOT, "kernel", "fs", "fat12", "fat12.c")]
+                os.path.join(ROOT, "kernel", "fs", "fat12", "fat12.c"),
+                os.path.join(ROOT, "kernel", "net", "net.c")]
     if not sources:
         sys.exit("no kernel/arch/x86_64/**/*.c files found")
     run([nasm, "-f", "win64", entry_asm, "-o", entry_obj])
@@ -1017,7 +1019,7 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 "HAKU64-MODULE-FS-OK", "HAKU64-MODULE-FS-RELEASE-OK",
                 "HAKU64-USER-MODULE-OK",
                 "HAKU64-MODULE-UNLOAD-OK", "HAKU64-LIBC-OK",
-                "HAKU64-SELFTEST-OK"]
+                "HAKU64-NET-OK", "HAKU64-SELFTEST-OK"]
     ap64_markers = ["HAKU64-AP-CPU: running on 1",
                     "HAKU64-AP-TLS-OK", "HAKU64-AP-SIGNAL-OK",
                     "HAKU64-AP-SCHED-OK", "HAKU64-AP-EXIT-OK",
@@ -1331,6 +1333,7 @@ def main():
         os.path.join(kernel_dir, "fs", "initramfs"),
         os.path.join(kernel_dir, "kernel"),
         os.path.join(kernel_dir, "module"),
+        os.path.join(kernel_dir, "net"),
     ]
     fat12_script = os.path.join(ROOT, "tools", "mkfat12.py")
     cpio_script = os.path.join(ROOT, "tools", "mkcpio.py")
@@ -1828,6 +1831,7 @@ def main():
             "KBD-OK",        # PS/2 keyboard IRQ1 handler installed
             "TERMINAL-OK",   # terminal/display abstraction selected a backend
             "TERMINAL-CSI-OK", # ESC[6n consumed and answered on stdin
+            "NET-LOOPBACK-OK", # ICMP echo, UDP and TCP over the loopback stack
             "T+1s",          # hardware timer IRQs arriving
             "T+2s",
             "T+3s",

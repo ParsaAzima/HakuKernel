@@ -1,0 +1,95 @@
+/* Haku networking: a small, freestanding IPv4 stack shared by both ports.
+ *
+ * The stack is deliberately bounded: a fixed interface table, a fixed packet
+ * pool and a fixed socket table. No allocator, no timer callback and no IRQ
+ * work is needed for the loopback path, which is what the boot self-tests
+ * use. A real device driver (virtio-net) calls net_receive() from its IRQ
+ * handler and net_transmit() from itsTX path; the same protocol code handles
+ * both.
+ *
+ * Addresses are stored in network byte order, exactly as they appear on the
+ * wire. The helpers net_htons/net_htonl do the byte swap on these little
+ * endian ports.
+ */
+#ifndef HAKU_NET_H
+#define HAKU_NET_H
+
+#include "cpu.h"
+
+#define NET_AF_INET       2u
+#define NET_SOCK_STREAM   1u
+#define NET_SOCK_DGRAM    2u
+#define NET_SOCK_RAW      3u
+
+#define NET_MAX_IFACES    4u
+#define NET_MAX_SOCKETS   16u
+#define NET_MAX_BACKLOG   4u
+#define NET_PKT_SIZE      1536u
+#define NET_PKT_COUNT     32u
+#define NET_IFNAME_LEN    8u
+
+/* Socket states. A listening socket stays in NET_LISTEN; accept() clones it
+ * into a new socket that moves through the handshake to NET_ESTABLISHED. */
+#define NET_CLOSED        0u
+#define NET_BOUND         1u
+#define NET_LISTEN        2u
+#define NET_SYN_SENT      3u
+#define NET_ESTABLISHED   4u
+#define NET_CLOSE_WAIT    5u
+
+#define NET_IPPROTO_ICMP  1u
+#define NET_IPPROTO_TCP   6u
+#define NET_IPPROTO_UDP   17u
+
+#define NET_ERR           (-1)
+#define NET_OK            0
+
+/* Initialise the loopback interface and the packet/socket tables. Safe to
+ * call more than once; the second call is a no-op. */
+int net_init(void);
+
+/* Byte order and checksum helpers, exported for device drivers and tests. */
+uint16_t net_htons(uint16_t value);
+uint32_t net_htonl(uint32_t value);
+uint16_t net_checksum(const void *data, uint32_t length);
+
+/* Interface registry. `ip`, `mask` and `gateway` are in network byte order. */
+int net_iface_register(const char *name, const uint8_t mac[6], uint32_t ip,
+                       uint32_t mask, uint32_t gateway, uint32_t mtu,
+                       int (*transmit)(uint32_t iface, const uint8_t *frame,
+                                       uint32_t length));
+int net_iface_by_ip(uint32_t ip);
+int net_iface_count(void);
+const char *net_iface_name(int iface);
+uint32_t net_iface_ip(int iface);
+uint32_t net_iface_mask(int iface);
+
+/* A device driver hands a complete Ethernet frame to the stack. The loopback
+ * interface uses the same entry point from its transmit hook. */
+int net_receive(int iface, const uint8_t *frame, uint32_t length);
+
+/* Socket API. These are the kernel-side operations the syscall layer calls;
+ * an fd table maps a descriptor to one of these ids. */
+int net_socket(int domain, int type, int protocol);
+int net_bind(int id, uint32_t ip, uint16_t port);
+int net_listen(int id, uint32_t backlog);
+int net_connect(int id, uint32_t ip, uint16_t port);
+int net_accept(int id, uint32_t *ip, uint16_t *port);
+int net_send(int id, const void *data, uint32_t length);
+int net_sendto(int id, const void *data, uint32_t length, uint32_t ip,
+               uint16_t port);
+int net_recv(int id, void *data, uint32_t capacity);
+int net_recvfrom(int id, void *data, uint32_t capacity, uint32_t *ip,
+                 uint16_t *port);
+int net_shutdown(int id);
+int net_close(int id);
+uint32_t net_socket_state(int id);
+uint32_t net_socket_rx_pending(int id);
+uint32_t net_stat_packets(void);
+uint32_t net_stat_dropped(void);
+
+/* Boot self-test: ICMP echo, UDP datagram and a TCP connect/send/recv/close
+ * over loopback. Returns 1 when every step worked. */
+int net_self_test(void);
+
+#endif
