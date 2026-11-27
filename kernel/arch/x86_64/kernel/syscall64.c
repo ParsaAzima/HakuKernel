@@ -23,6 +23,7 @@
  * copy loops below only touch physical frames through the physmap.
  */
 #include "haku64.h"
+#include "net.h"
 #include "haku_module.h"
 
 /* Defined with getrandom() below; the start-stack builder uses the same
@@ -962,6 +963,28 @@ static u64 sys64_write(u64 fd, u64 buffer, u64 count) {
     int id = sched64_current(), file, access;
     u64 space, written = 0;
 
+    {
+        int sid = fs64_socket_id(id, (int)fd);
+        if (sid >= 0) {
+            u8 chunk[256];
+            u64 done = 0;
+
+            space = current_space();
+            if (count > SYS64_MAX_WRITE) count = SYS64_MAX_WRITE;
+            while (done < count) {
+                u64 n = count - done;
+                int sent;
+
+                if (n > sizeof(chunk)) n = sizeof(chunk);
+                if (!copy_from_user64(space, chunk, buffer + done, n))
+                    return done ? done : (u64)0 - SYS64_EFAULT;
+                sent = net_send(sid, chunk, (u32)n);
+                if (sent <= 0) return done ? done : (u64)0 - SYS64_EIO;
+                done += (u64)sent;
+            }
+            return done;
+        }
+    }
     if (fs64_fd_pipe(id, (int)fd))
         return sys64_pipe_write(id, (int)fd, buffer, count);
     if (!fs64_fd_console(id, (int)fd)) {
@@ -1387,6 +1410,28 @@ static u64 sys64_read(u64 fd, u64 buffer, u64 count) {
     u64 space, pos, size, done = 0;
     u8 chunk[64];
 
+    {
+        int sid = fs64_socket_id(id, (int)fd);
+        if (sid >= 0) {
+            u8 socket_chunk[256];
+            u64 space64 = current_space();
+
+            if (count > SYS64_MAX_WRITE) count = SYS64_MAX_WRITE;
+            while (done < count) {
+                u64 n = count - done;
+                int got;
+
+                if (n > sizeof(socket_chunk)) n = sizeof(socket_chunk);
+                got = net_recv(sid, socket_chunk, (u32)n);
+                if (got <= 0) break;
+                if (!copy_to_user64(space64, buffer + done, socket_chunk,
+                                    (u64)got))
+                    return done ? done : (u64)0 - SYS64_EFAULT;
+                done += (u64)got;
+            }
+            return done;
+        }
+    }
     if (fs64_fd_pipe(id, (int)fd))
         return sys64_pipe_read(id, (int)fd, buffer, count);
     file = fs64_fd_file(id, (int)fd);
@@ -2702,6 +2747,13 @@ static u32 sys64_poll_events(int id, int fd, u16 requested) {
     int kind, file;
 
     if (fd < 0) return SYS64_POLLNVAL;
+    {
+        int sid = fs64_socket_id(id, fd);
+        if (sid >= 0)
+            return (requested & SYS64_POLLOUT)
+                       ? SYS64_POLLOUT
+                       : (net_socket_rx_pending(sid) ? SYS64_POLLIN : 0);
+    }
     if (fs64_fd_pipe(id, fd)) {
         int index = fs64_fd_pipe_index(id, fd);
         u32 ready = 0;
@@ -3245,6 +3297,41 @@ regs64_t *sys64_signal_deliver(regs64_t *frame) {
     return frame;
 }
 
+/* sockaddr_in: family (2 bytes), port in network order, IPv4 address, then
+ * eight padding bytes. The net stack takes the port in host order. */
+static int sock64_addr(u64 user, u32 *ip, u16 *port) {
+    u8 raw[16];
+
+    if (!user || !copy_from_user64(current_space(), raw, user, sizeof(raw)))
+        return 0;
+    if ((raw[0] | ((u16)raw[1] << 8)) != 2u) return 0;
+    *port = (u16)(((u16)raw[2] << 8) | raw[3]);
+    memcpy(ip, raw + 4, 4);
+    return 1;
+}
+
+static void sock64_store_addr(u64 user, u32 ip, u16 port) {
+    u8 raw[16];
+
+    if (!user) return;
+    memset(raw, 0, sizeof(raw));
+    raw[0] = 2;
+    raw[2] = (u8)(port >> 8);
+    raw[3] = (u8)port;
+    memcpy(raw + 4, &ip, 4);
+    (void)copy_to_user64(current_space(), user, raw, sizeof(raw));
+}
+
+static u64 net64_result(int value) {
+    return value == NET_OK ? 0u : (u64)0 - (u64)SYS64_EINVAL;
+}
+
+/* One loopback payload fits comfortably in this buffer; the net stack itself
+ * caps a frame at NET_PKT_SIZE (1536), so the syscall never copies more than
+ * the stack can carry. User data is copied through it instead of being handed
+ * to the net stack as an unchecked ring-3 pointer. */
+#define SOCK64_BUF 1408u
+
 regs64_t *sys64_dispatch(regs64_t *frame) {
     u32 in_user = ((u32)frame->cs & 3u) == 3u;
     u32 wrote = 0;
@@ -3645,6 +3732,128 @@ regs64_t *sys64_dispatch(regs64_t *frame) {
     case K64_SYS_GETCPU:
         result = sys64_getcpu(frame->rdi, frame->rsi, frame->rdx);
         break;
+
+    case K64_SYS_SOCKET:
+        result = (u64)(s64)fs64_socket(sched64_current(), (int)frame->rdi,
+                                       (int)frame->rsi, (int)frame->rdx);
+        break;
+    case K64_SYS_BIND:
+    case K64_SYS_CONNECT: {
+        int sid = fs64_socket_id(sched64_current(), (int)frame->rdi);
+        u32 ip = 0;
+        u16 port = 0;
+        int done;
+
+        if (sid < 0 || !sock64_addr(frame->rsi, &ip, &port)) {
+            result = (u64)0 - (u64)SYS64_EINVAL;
+            break;
+        }
+        done = frame->rax == K64_SYS_BIND ? net_bind(sid, ip, port)
+                                          : net_connect(sid, ip, port);
+        result = net64_result(done);
+        break;
+    }
+    case K64_SYS_LISTEN: {
+        int sid = fs64_socket_id(sched64_current(), (int)frame->rdi);
+        result = sid < 0 ? (u64)0 - (u64)SYS64_EBADF
+                         : net64_result(net_listen(sid, (u32)frame->rsi));
+        break;
+    }
+    case K64_SYS_ACCEPT: {
+        int sid = fs64_socket_id(sched64_current(), (int)frame->rdi);
+        u32 ip = 0;
+        u16 port = 0;
+        int child, fd;
+
+        if (sid < 0) {
+            result = (u64)0 - (u64)SYS64_EBADF;
+            break;
+        }
+        child = net_accept(sid, &ip, &port);
+        if (child < 0) {
+            result = (u64)0 - (u64)SYS64_EAGAIN;
+            break;
+        }
+        fd = fs64_adopt_socket(sched64_current(), child);
+        if (fd < 0) {
+            (void)net_close(child);
+            result = (u64)(s64)fd;
+            break;
+        }
+        sock64_store_addr(frame->rsi, ip, port);
+        result = (u64)fd;
+        break;
+    }
+    case K64_SYS_SENDTO: {
+        int sid = fs64_socket_id(sched64_current(), (int)frame->rdi);
+        u8 chunk[SOCK64_BUF];
+        u32 ip = 0;
+        u16 port = 0;
+        u64 count = frame->rdx;
+        int sent;
+
+        if (sid < 0) {
+            result = (u64)0 - (u64)SYS64_EBADF;
+            break;
+        }
+        /* The destination is the 5th syscall argument (R8), its length the
+         * 6th (R9); send() passes NULL/0 to stay on the connected socket. */
+        if (frame->r8 && !sock64_addr(frame->r8, &ip, &port)) {
+            result = (u64)0 - (u64)SYS64_EINVAL;
+            break;
+        }
+        if (count > (u64)SOCK64_BUF) count = (u64)SOCK64_BUF;
+        if (count && !copy_from_user64(current_space(), chunk, frame->rsi,
+                                       count)) {
+            result = (u64)0 - (u64)SYS64_EFAULT;
+            break;
+        }
+        sent = frame->r8 ? net_sendto(sid, chunk, (u32)count, ip, port)
+                         : net_send(sid, chunk, (u32)count);
+        /* The net stack reports success as NET_OK; send(2) returns the
+         * number of bytes accepted. */
+        result = sent == NET_ERR ? (u64)0 - (u64)SYS64_EIO : count;
+        break;
+    }
+    case K64_SYS_RECVFROM: {
+        int sid = fs64_socket_id(sched64_current(), (int)frame->rdi);
+        u8 chunk[SOCK64_BUF];
+        u32 ip = 0;
+        u16 port = 0;
+        u64 count = frame->rdx;
+        int got;
+
+        if (sid < 0) {
+            result = (u64)0 - (u64)SYS64_EBADF;
+            break;
+        }
+        if (count > (u64)SOCK64_BUF) count = (u64)SOCK64_BUF;
+        got = net_recvfrom(sid, chunk, (u32)count, &ip, &port);
+        if (got == NET_ERR) {
+            result = (u64)0 - (u64)SYS64_EIO;
+            break;
+        }
+        if (got > 0 &&
+            !copy_to_user64(current_space(), frame->rsi, chunk, (u64)got)) {
+            result = (u64)0 - (u64)SYS64_EFAULT;
+            break;
+        }
+        if (frame->r8) {
+            u32 length = 16u;         /* sizeof(struct sockaddr_in) */
+            sock64_store_addr(frame->r8, ip, port);
+            if (frame->r9)
+                (void)copy_to_user64(current_space(), frame->r9, &length,
+                                     sizeof(length));
+        }
+        result = (u64)got;
+        break;
+    }
+    case K64_SYS_SHUTDOWN: {
+        int sid = fs64_socket_id(sched64_current(), (int)frame->rdi);
+        result = sid < 0 ? (u64)0 - (u64)SYS64_EBADF
+                         : net64_result(net_shutdown(sid));
+        break;
+    }
 
     case K64_SYS_GETRANDOM:
         result = sys64_getrandom(frame->rdi, frame->rsi, frame->rdx);

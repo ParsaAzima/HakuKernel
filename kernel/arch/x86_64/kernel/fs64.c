@@ -36,6 +36,7 @@
  */
 #include "haku64.h"
 #include "fat12.h"
+#include "net.h"
 #include "procfs64.h"
 #include "ramfs64.h"
 #include "vfs64.h"
@@ -74,6 +75,7 @@ typedef struct {
     u32 backend;                   /* VFS64_MOUNT_FAT/RAM/DEV/PROC/MODULE */
     int dev;                       /* device number when backend is dev */
     u32 pipe;                      /* ring index when slot is FS64_PIPE */
+    u32 socket;                    /* net socket id when slot is FS64_SOCKET */
     u32 nonblock;                  /* O_NONBLOCK on this description */
     u32 flags;                     /* 0 read, 1 write, 2 read-write */
     u64 pos;
@@ -95,6 +97,8 @@ typedef struct {
  * module image. */
 #define FS64_MODFILE  (-5)
 #define FS64_MODDIR   (-6)
+/* A socket backed by the shared net stack: no cache slot, just a socket id. */
+#define FS64_SOCKET   (-7)
 
 /* One descriptor table per task: an index into the description table. -1 is
  * a free descriptor, and for 0..2 it is also the implicit console every task
@@ -1741,6 +1745,61 @@ int fs64_pipe(int task, u64 flags, int *read_fd, int *write_fd) {
     return 0;
 }
 
+/* Sockets are ordinary descriptors: read/write/close/poll already dispatch
+ * on the description's slot, so only creation and the socket-specific id
+ * lookup need new helpers here. */
+int fs64_socket(int task, int domain, int type, int protocol) {
+    fs64_desc_t *desc;
+    int socket, fd = -1;
+
+    socket = net_socket(domain, type, protocol);
+    if (socket < 0) return -FS64_EINVAL;
+    if (task < 0 || task >= (int)K64_TASK_MAX) {
+        (void)net_close(socket);
+        return -FS64_EINVAL;
+    }
+    task = fd_task(task);
+    for (int i = 3; i < (int)FS64_FD_MAX; i++)
+        if (fd_desc[task][i] < 0) { fd = i; break; }
+    desc = fd < 0 ? 0 : desc_alloc();
+    if (!desc) {
+        (void)net_close(socket);
+        return -FS64_EMFILE;
+    }
+    desc->slot = FS64_SOCKET;
+    desc->socket = (u32)socket;
+    desc->flags = 2;                 /* read-write */
+    fd_desc[task][fd] = desc_index(desc);
+    return fd;
+}
+
+int fs64_adopt_socket(int task, int socket) {
+    fs64_desc_t *desc;
+    int fd = -1;
+
+    if (socket < 0 || task < 0 || task >= (int)K64_TASK_MAX)
+        return -FS64_EINVAL;
+    task = fd_task(task);
+    for (int i = 3; i < (int)FS64_FD_MAX; i++)
+        if (fd_desc[task][i] < 0) { fd = i; break; }
+    desc = fd < 0 ? 0 : desc_alloc();
+    if (!desc) return -FS64_EMFILE;  /* the caller closes the child socket */
+    desc->slot = FS64_SOCKET;
+    desc->socket = (u32)socket;
+    desc->flags = 2;
+    fd_desc[task][fd] = desc_index(desc);
+    return fd;
+}
+
+int fs64_socket_id(int task, int fd) {
+    fs64_desc_t *desc;
+
+    task = fd_task(task);
+    desc = fd_get(task, fd);
+    if (!desc || desc->slot != FS64_SOCKET) return -FS64_EBADF;
+    return (int)desc->socket;
+}
+
 /* Move `fd` to `target`: close whatever target held, then point it at the
  * same description. The description is shared, so both descriptors follow
  * one file offset from here on. */
@@ -1812,6 +1871,8 @@ void fs64_fd_close(int task, int fd) {
         if (slot_index == FS64_PIPE)
             pipe64_unref((int)desc->pipe,
                          desc->flags == K64_O_RDONLY ? 0 : 1);
+        if (slot_index == FS64_SOCKET)
+            (void)net_close((int)desc->socket);
         desc->used = 0;
         desc->slot = -1;
     }

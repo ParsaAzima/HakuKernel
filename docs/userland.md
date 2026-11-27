@@ -17,7 +17,7 @@ syscall entry differ at every level.
 `include/haku/` doubles as a freestanding C SDK: `<haku/haku.h>` includes the
 syscall ABI, `types.h`, `errno.h`, `string.h`, `stdlib.h`, `unistd.h`,
 `fcntl.h`, `stat.h`, `stdio.h`, `signal.h`, `mman.h`, `futex.h`, `dirent.h`,
-`poll.h`, `termios.h`, and `resource.h`.
+`poll.h`, `termios.h`, `resource.h`, and `socket.h`.
 
 - Raw syscalls: `haku_syscall0`..`haku_syscall4` in `user/lib/syscall.asm`
   (i386 `int 0x80`, arguments in `ebx`/`ecx`/`edx`/`esi`, result in `eax`).
@@ -41,6 +41,11 @@ syscall ABI, `types.h`, `errno.h`, `string.h`, `stdlib.h`, `unistd.h`,
   `munmap`, `set_thread_area`, and `get_thread_area` in `user/lib/mman.c`,
   with the `PROT_*`, `MAP_*`, `MREMAP_*`, and `MADV_*` constants in
   `include/haku/mman.h`.
+- Sockets: `socket`, `bind`, `connect`, `listen`, `accept`, `send`, `recv`,
+  `sendto`, `recvfrom` and `shutdown` in `user/lib/socket.c`, using the Linux
+  i386 `socketcall(2)` multiplexer. The x86-64 equivalents live in
+  `user/lib64/socket64.c`. [Networking](networking.md) describes the shared
+  stack and its loopback-only limits.
 - Strings and memory: `mem*`, `str*`, `atoi`, `malloc`/`calloc`/`realloc`/
   `free` (a first-fit free list over `brk`), and `printf`/`puts`/`putchar`
   with a `%c/%s/%d/%u/%x/%X/%p` subset (no floats; the formatter builds the

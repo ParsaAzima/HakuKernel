@@ -277,6 +277,10 @@ int32_t vfs_getdents(uint32_t pid, uint32_t fd, void *buffer, uint32_t count);
  * the pipe is empty/full, unless fcntl marked the description non-blocking,
  * and a read returns 0 once every write end is closed. */
 int32_t vfs_pipe(uint32_t pid, uint32_t *fds);
+/* Sockets are ordinary descriptors backed by the shared net stack. */
+int32_t vfs_socket(uint32_t pid, int domain, int type, int protocol);
+int32_t vfs_adopt_socket(uint32_t pid, int socket);
+int32_t vfs_socket_id(uint32_t pid, uint32_t fd);
 /* fcntl(2) support: duplicate onto the lowest free descriptor at or above
  * minfd, and read/modify the status flags (O_APPEND, O_NONBLOCK are the
  * only ones that take effect). */

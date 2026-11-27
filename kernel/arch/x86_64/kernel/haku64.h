@@ -310,6 +310,15 @@ typedef signed long long s64;
 #define K64_SYS_STATX         332u
 #define K64_SYS_GETCPU        309u
 #define K64_SYS_FACCESSAT2    439u
+/* Linux x86-64 socket calls are individual syscall numbers. */
+#define K64_SYS_SOCKET         41u
+#define K64_SYS_CONNECT        42u
+#define K64_SYS_ACCEPT         43u
+#define K64_SYS_SENDTO         44u
+#define K64_SYS_RECVFROM       45u
+#define K64_SYS_SHUTDOWN       48u
+#define K64_SYS_BIND           49u
+#define K64_SYS_LISTEN         50u
 
 /* *at flags. Haku has no symbolic links, so NOFOLLOW is accepted and
  * ignored; EMPTY_PATH makes an empty path mean "the dirfd itself". */
@@ -1293,6 +1302,11 @@ int fs64_fd_set_nonblock(int task, int fd, int on);
 /* pipe()/pipe2(): two fresh descriptions on the lowest free descriptors, or a
  * negative errno. `flags` accepts O_NONBLOCK and O_CLOEXEC. */
 int fs64_pipe(int task, u64 flags, int *read_fd, int *write_fd);
+/* Socket descriptors use the same table; read/write/close/poll dispatch on
+ * the FS64_SOCKET slot, these helpers create them and recover the net id. */
+int fs64_socket(int task, int domain, int type, int protocol);
+int fs64_adopt_socket(int task, int socket);
+int fs64_socket_id(int task, int fd);
 int fs64_fd_dup(int task, int fd, int minimum);
 int fs64_fd_dup2(int task, int fd, int target);
 int fs64_fd_console(int task, int fd);

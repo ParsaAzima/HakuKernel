@@ -1019,7 +1019,8 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 "HAKU64-MODULE-FS-OK", "HAKU64-MODULE-FS-RELEASE-OK",
                 "HAKU64-USER-MODULE-OK",
                 "HAKU64-MODULE-UNLOAD-OK", "HAKU64-LIBC-OK",
-                "HAKU64-NET-OK", "HAKU64-SELFTEST-OK"]
+                "HAKU64-NET-OK", "HAKU64-USER-NET-OK",
+                "HAKU64-SELFTEST-OK"]
     ap64_markers = ["HAKU64-AP-CPU: running on 1",
                     "HAKU64-AP-TLS-OK", "HAKU64-AP-SIGNAL-OK",
                     "HAKU64-AP-SCHED-OK", "HAKU64-AP-EXIT-OK",
@@ -1832,6 +1833,7 @@ def main():
             "TERMINAL-OK",   # terminal/display abstraction selected a backend
             "TERMINAL-CSI-OK", # ESC[6n consumed and answered on stdin
             "NET-LOOPBACK-OK", # ICMP echo, UDP and TCP over the loopback stack
+            "USER-NET-OK",   # socket syscalls from ring 3 on loopback
             "T+1s",          # hardware timer IRQs arriving
             "T+2s",
             "T+3s",

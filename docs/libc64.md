@@ -45,6 +45,7 @@ compiles the two independently, and neither build touches the other's files.
 | `unistd64.c` | `read`, `write`, `open`, `close`, `lseek`, `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `poll`, `ioctl`, `unlink`, `rename`, `mkdir`, `rmdir`, `chdir`, `getcwd`, `access`, `getpid`, `gettid`, `getppid`, `arch_prctl`, `fork`, `waitpid`, `execve`, `exit`, `_exit`, `brk`, `sbrk`, `stat`, `lstat`, `fstat`, `nanosleep`, `sleep`, `clock_gettime`, `uname`. |
 | `mman64.c` | `mmap`, `munmap`, `mprotect`. |
 | `signal64.c` | `sigaction`, `sigprocmask`, `sigaltstack`, `signal`, `raise`; `sigaction` sets `SA_RESTORER` and points it at `haku64_restore_rt`. |
+| `socket64.c` | The socket wrappers declared in `include/haku/socket.h`: `socket`, `bind`, `connect`, `listen`, `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`. Each is a direct shell around its Linux x86-64 syscall number; `send` and `recv` pass a NULL destination explicitly. |
 
 Everything returns `-1` and sets `errno` on failure, using the kernel's
 `-errno` return value; the raw `haku64_syscall*` wrappers do not translate it.
@@ -363,6 +364,7 @@ regression says what broke instead of only changing an exit status:
 | `HAKU64-USER-TTY-EOF-OK` | `^D` on the next, empty line returned a zero-length read instead of blocking |
 | `HAKU64-USER-TTY-INTR-OK` | `^C` ran the installed `SIGINT` handler, the read failed with `EINTR`, and the typed line was discarded |
 | `HAKU64-USER-ERRNO-THREAD-OK` | a thread's `errno` write did not reach its creator's |
+| `HAKU64-USER-NET-OK` | ring 3 bound and listened on a TCP socket, connected and accepted a peer, sent and received a payload, then sent and received a UDP datagram through `sendto`/`recvfrom` on loopback |
 | `HAKU64-USER-THREAD-EXEC-IMAGE-OK` | the image a thread `execve`d is running (printed by the new image) |
 | `HAKU64-USER-THREAD-EXEC-OK` | the exec ended the group leader, which was reaped, and the thread's image exited with 42 |
 | `HAKU64-LIBC-OK` | every check passed; required by the x64 marker list |

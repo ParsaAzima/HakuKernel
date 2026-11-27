@@ -16,6 +16,7 @@
 #include "haku_module.h"
 #include "heap.h"
 #include "vfs.h"
+#include "net.h"
 
 /* Largest program image the loader accepts. It has to cover a static libc
  * binary: a musl busybox is about 1 MiB, so 1.2 MiB leaves headroom. The
@@ -2622,6 +2623,178 @@ static uint32_t sys_delete_module(uint32_t user_name, uint32_t flags) {
     return (uint32_t)module_unload(name);
 }
 
+/* Linux i386 routes every socket operation through one syscall: EBX holds
+ * the call number and ECX points at an array of arguments. Haku follows that
+ * ABI so a static musl binary can issue socket calls without a shim. */
+#define HAKU_SOCKETCALL_SOCKET    1u
+#define HAKU_SOCKETCALL_BIND      2u
+#define HAKU_SOCKETCALL_CONNECT   3u
+#define HAKU_SOCKETCALL_LISTEN    4u
+#define HAKU_SOCKETCALL_ACCEPT    5u
+#define HAKU_SOCKETCALL_SEND      9u
+#define HAKU_SOCKETCALL_RECV      10u
+#define HAKU_SOCKETCALL_SENDTO    11u
+#define HAKU_SOCKETCALL_RECVFROM  12u
+#define HAKU_SOCKETCALL_SHUTDOWN  13u
+
+/* One loopback payload fits in this buffer; user data is copied through it
+ * rather than passed straight to the net stack as an unchecked pointer. */
+#define SOCKETCALL_BUF 1408u
+
+static int net_result(int value) {
+    return value == NET_OK ? 0 : -HAKU_EINVAL;
+}
+
+/* Copy one sockaddr_in. The port is stored in network order on the wire and
+ * the net stack takes it in host order, so swap it here. */
+static int socketcall_addr(uint32_t user, uint32_t *ip, uint16_t *port) {
+    uint8_t raw[16];
+
+    if (!user || !copy_from_user(raw, user, sizeof(raw))) return 0;
+    if ((raw[0] | ((uint16_t)raw[1] << 8)) != 2u) return 0;
+    *port = (uint16_t)(((uint16_t)raw[2] << 8) | raw[3]);
+    memcpy(ip, raw + 4, 4);
+    return 1;
+}
+
+static void socketcall_store_addr(uint32_t user, uint32_t ip, uint16_t port) {
+    uint8_t raw[16];
+
+    if (!user) return;
+    memset(raw, 0, sizeof(raw));
+    raw[0] = 2;
+    raw[2] = (uint8_t)(port >> 8);
+    raw[3] = (uint8_t)port;
+    memcpy(raw + 4, &ip, 4);
+    (void)copy_to_user(user, raw, sizeof(raw));
+}
+
+static regs_t *sys_socketcall(regs_t *r) {
+    uint32_t args[6];
+    uint32_t pid = scheduler_current_pid();
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    int32_t sid;
+    int result;
+
+    if (!r->ecx || !copy_from_user(args, r->ecx, sizeof(args))) {
+        r->eax = (uint32_t)-HAKU_EFAULT;
+        return r;
+    }
+    switch (r->ebx) {
+    case HAKU_SOCKETCALL_SOCKET:
+        r->eax = (uint32_t)vfs_socket(pid, (int)args[0], (int)args[1],
+                                      (int)args[2]);
+        return r;
+    case HAKU_SOCKETCALL_BIND:
+    case HAKU_SOCKETCALL_CONNECT:
+        sid = vfs_socket_id(pid, args[0]);
+        if (sid < 0 || !socketcall_addr(args[1], &ip, &port)) {
+            r->eax = (uint32_t)-HAKU_EINVAL;
+            return r;
+        }
+        result = r->ebx == HAKU_SOCKETCALL_BIND ? net_bind(sid, ip, port)
+                                                : net_connect(sid, ip, port);
+        r->eax = (uint32_t)net_result(result);
+        return r;
+    case HAKU_SOCKETCALL_LISTEN:
+        sid = vfs_socket_id(pid, args[0]);
+        r->eax = (uint32_t)(sid < 0 ? -HAKU_EBADF
+                                   : net_result(net_listen(sid, args[1])));
+        return r;
+    case HAKU_SOCKETCALL_ACCEPT: {
+        int child;
+
+        sid = vfs_socket_id(pid, args[0]);
+        if (sid < 0) {
+            r->eax = (uint32_t)-HAKU_EBADF;
+            return r;
+        }
+        child = net_accept(sid, &ip, &port);
+        if (child < 0) {
+            r->eax = (uint32_t)-HAKU_EAGAIN;
+            return r;
+        }
+        result = vfs_adopt_socket(pid, child);
+        if (result < 0) {
+            (void)net_close(child);
+            r->eax = (uint32_t)result;
+            return r;
+        }
+        socketcall_store_addr(args[1], ip, port);
+        r->eax = (uint32_t)result;
+        return r;
+    }
+    case HAKU_SOCKETCALL_SEND:
+    case HAKU_SOCKETCALL_SENDTO: {
+        uint8_t chunk[SOCKETCALL_BUF];
+        uint32_t target_ip = 0;
+        uint16_t target_port = 0;
+        uint32_t count = args[2];
+
+        sid = vfs_socket_id(pid, args[0]);
+        if (sid < 0) {
+            r->eax = (uint32_t)-HAKU_EBADF;
+            return r;
+        }
+        if (r->ebx == HAKU_SOCKETCALL_SENDTO &&
+            !socketcall_addr(args[4], &target_ip, &target_port)) {
+            r->eax = (uint32_t)-HAKU_EINVAL;
+            return r;
+        }
+        if (count > (uint32_t)SOCKETCALL_BUF) count = (uint32_t)SOCKETCALL_BUF;
+        if (count && !copy_from_user(chunk, args[1], count)) {
+            r->eax = (uint32_t)-HAKU_EFAULT;
+            return r;
+        }
+        result = r->ebx == HAKU_SOCKETCALL_SEND
+                     ? net_send(sid, chunk, count)
+                     : net_sendto(sid, chunk, count, target_ip, target_port);
+        /* NET_OK means "sent"; send(2) still reports the byte count. */
+        r->eax = (uint32_t)(result == NET_ERR ? -HAKU_EIO : count);
+        return r;
+    }
+    case HAKU_SOCKETCALL_RECV:
+    case HAKU_SOCKETCALL_RECVFROM: {
+        uint8_t chunk[SOCKETCALL_BUF];
+        uint32_t count = args[2];
+
+        sid = vfs_socket_id(pid, args[0]);
+        if (sid < 0) {
+            r->eax = (uint32_t)-HAKU_EBADF;
+            return r;
+        }
+        if (count > (uint32_t)SOCKETCALL_BUF) count = (uint32_t)SOCKETCALL_BUF;
+        result = net_recvfrom(sid, chunk, count, &ip, &port);
+        if (result == NET_ERR) {
+            r->eax = (uint32_t)-HAKU_EIO;
+            return r;
+        }
+        if (result > 0 && !copy_to_user(args[1], chunk, (uint32_t)result)) {
+            r->eax = (uint32_t)-HAKU_EFAULT;
+            return r;
+        }
+        if (r->ebx == HAKU_SOCKETCALL_RECVFROM) {
+            socketcall_store_addr(args[4], ip, port);
+            if (args[5]) {
+                uint32_t length = 16u;   /* sizeof(struct sockaddr_in) */
+                (void)copy_to_user(args[5], &length, sizeof(length));
+            }
+        }
+        r->eax = (uint32_t)result;
+        return r;
+    }
+    case HAKU_SOCKETCALL_SHUTDOWN:
+        sid = vfs_socket_id(pid, args[0]);
+        r->eax = (uint32_t)(sid < 0 ? -HAKU_EBADF
+                                   : net_result(net_shutdown(sid)));
+        return r;
+    default:
+        r->eax = (uint32_t)-HAKU_ENOSYS;
+        return r;
+    }
+}
+
 regs_t *user_syscall(regs_t *r) {
     scheduler_note_syscall();
     switch (r->eax) {
@@ -2813,6 +2986,8 @@ regs_t *user_syscall(regs_t *r) {
         r->eax = 0;
         return r;
     }
+    case HAKU_SYS_SOCKETCALL:
+        return sys_socketcall(r);
     case HAKU_SYS_GETPID:
         /* A thread reports its process, not its own tid. */
         r->eax = scheduler_current_tgid();

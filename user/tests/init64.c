@@ -11,6 +11,7 @@
  */
 #include <haku/abi64.h>
 #include <haku/pthread.h>
+#include <haku/socket.h>
 
 #define FAILED_MAX 32
 
@@ -1579,6 +1580,69 @@ static void test_tty_signals(void) {
                " and SIGHUP hangs up the foreground group\n");
 }
 
+static unsigned short net_swap16(unsigned short value) {
+    return (unsigned short)((value >> 8) | (value << 8));
+}
+
+/* Socket calls from ring 3: bind/listen/connect/accept and a UDP datagram
+ * all travel through the shared loopback stack. */
+static void test_network(void) {
+    struct sockaddr_in address;
+    unsigned char payload[8] = {'H', 'a', 'k', 'u', 'S', 'o', 'c', 'k'};
+    unsigned char buffer[32];
+    unsigned int length = sizeof(address);
+    int server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int accepted;
+    int datagram_server;
+    int datagram_client;
+    int count;
+
+    check(server >= 0 && client >= 0, "socket");
+    if (server < 0 || client < 0) return;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = net_swap16(9200);
+    address.sin_addr.s_addr = 0x0100007Fu;
+    check(bind(server, (struct sockaddr *)&address, length) == 0, "bind");
+    check(listen(server, 2) == 0, "listen");
+    check(connect(client, (struct sockaddr *)&address, length) == 0,
+          "connect");
+    accepted = accept(server, (struct sockaddr *)&address, &length);
+    check(accepted >= 0, "accept");
+    if (accepted >= 0) {
+        check(send(client, payload, sizeof(payload), 0) ==
+                  (int)sizeof(payload), "send");
+        count = recv(accepted, buffer, sizeof(buffer), 0);
+        check(count == (int)sizeof(payload) &&
+              memcmp(buffer, payload, count) == 0, "recv");
+        close(accepted);
+    }
+    close(client);
+    close(server);
+
+    datagram_server = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    datagram_client = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    check(datagram_server >= 0 && datagram_client >= 0, "datagram socket");
+    if (datagram_server >= 0 && datagram_client >= 0) {
+        memset(&address, 0, sizeof(address));
+        address.sin_family = AF_INET;
+        address.sin_port = net_swap16(9201);
+        address.sin_addr.s_addr = 0x0100007Fu;
+        check(bind(datagram_server, (struct sockaddr *)&address,
+                   sizeof(address)) == 0, "datagram bind");
+        check(sendto(datagram_client, payload, sizeof(payload), 0,
+                     (struct sockaddr *)&address, sizeof(address)) ==
+                  (int)sizeof(payload), "sendto");
+        count = recvfrom(datagram_server, buffer, sizeof(buffer), 0,
+                         (struct sockaddr *)&address, &length);
+        check(count == (int)sizeof(payload) &&
+              memcmp(buffer, payload, count) == 0, "recvfrom");
+        close(datagram_client);
+        close(datagram_server);
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
 
@@ -1623,11 +1687,14 @@ int main(int argc, char **argv, char **envp) {
     test_pipe_blocking();
     test_console();
     test_console_history_scroll();
+    test_network();
 
     if (failures) {
         printf("HAKU64-LIBC-FAIL: %d check(s)\n", failures);
         return 1;
     }
+    printf("HAKU64-USER-NET-OK: socket bind listen accept send recv "
+           "sendto recvfrom on loopback\n");
     printf("HAKU64-LIBC-OK: printf, malloc, files, fork, mmap at ring 3\n");
     return 0;
 }

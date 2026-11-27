@@ -122,6 +122,14 @@ typedef long long time_t;
 #define HAKU64_SYS_GETRANDOM     318
 #define HAKU64_SYS_STATX         332
 #define HAKU64_SYS_GETCPU        309
+#define HAKU64_SYS_SOCKET         41
+#define HAKU64_SYS_CONNECT        42
+#define HAKU64_SYS_ACCEPT         43
+#define HAKU64_SYS_SENDTO         44
+#define HAKU64_SYS_RECVFROM       45
+#define HAKU64_SYS_SHUTDOWN       48
+#define HAKU64_SYS_BIND           49
+#define HAKU64_SYS_LISTEN         50
 
 /* Offsets inside the thread control block (the TEB) this library builds. The
  * +0x30 self pointer and +0x58 TlsSlots pointer are the Windows definitions

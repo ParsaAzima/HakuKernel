@@ -28,7 +28,7 @@ that needs new kernel work is 2.
 | Interrupts        | 64-bit IDT/TSS with IST, 8259 + PIT, RTC; SMP bring-up with per-CPU scheduling, LAPIC timers and TLB shootdown                                                                                                                                                                                                                                                 | same, including per-CPU scheduling on the APs (`--smp=1..4`)                   |
 | Ring 3            | `SYSCALL`/`SYSRET` + `INT 0x80`, page-by-page user copies, NX                                                                                                                                                                                                                                                                                                  | `INT 0x80`, page-by-page user copies                                           |
 | Processes         | round-robin scheduler, `fork`/COW, `execve`, `wait4` with `WUNTRACED`/`WCONTINUED`, threads and the pthread subset, `futex`, process groups and sessions, per-task signal dispositions with a handler frame and `sigaltstack`, `SIGSTOP`/`SIGCONT` with a stopped task state, `SIGTTIN` on a background console read and `SIGHUP` from a session leader's exit | same, plus job control and wait queues                                         |
-| Syscalls          | ported subset on the x86-64 numbers, including pipes, a blocking `poll`, signals 1..31 (`rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`/`sigaltstack`) and the console `ioctl` surface                                                                                                                                                                          | the subset a static musl/busybox userland needs, including pipes and signals   |
+| Syscalls          | ported subset on the x86-64 numbers, including pipes, a blocking `poll`, signals 1..31 (`rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`/`sigaltstack`), the console `ioctl` surface and loopback socket calls                                                                                                                                                   | the subset a static musl/busybox userland needs, including pipes, signals and `socketcall`-based loopback sockets |
 | Storage           | ATA PIO + FAT12 at `/disk` behind a page cache, RAM initramfs root, procfs, devfs (including module devices), read-only module filesystems (`/rom`), file writes                                                                                                                                                                                               | ATA PIO + FAT12 + VFS with ramfs, devfs, procfs, initramfs                     |
 | Display and input | shared VBE renderer (`drivers/fbcon.c`) drawing Terminus 8x16 as plain full-screen text with a 128-row scrollback ring, VGA text fallback, PS/2 keyboard with `0xE0` arrow/Home/End/Page keys, canonical line discipline (`tty64.c`) with 32-entry history and in-line editing, kernel-log display latch                                                       | the same renderer and font, plus the terminal line discipline and CSI handling |
 | Modules           | version 2 loader: log, ticks, heap, device and filesystem registration; a module filesystem is mounted at its own prefix and read through the VFS                                                                                                                                                                                                              | version 1 loader with device and filesystem registration                       |
@@ -393,9 +393,14 @@ loopback, then over QEMU's user-mode network with a virtio-net card.
 
 **Work.**
 
-- [ ] Socket descriptors inside the fd table: `socket`, `bind`, `connect`,  
-  `listen`, `accept`, `send`, `recv`, `shutdown` for `AF_INET`/`SOCK_STREAM`  
-  and `SOCK_DGRAM`; `poll` works on them.
+- [x] Socket descriptors inside the fd table: `socket`, `bind`, `connect`,
+  `listen`, `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown` for
+  `AF_INET`/`SOCK_STREAM` and `SOCK_DGRAM`, with `read`/`write`/`close` and
+  `poll` dispatching on both ports. x86-64 uses the individual Linux syscall
+  numbers; i386 uses `socketcall(2)`. User wrappers live in
+  `user/lib64/socket64.c` and `user/lib/socket.c`, and
+  `HAKU64-USER-NET-OK`/`USER-NET-OK` prove the ring-3 path end to end on
+  loopback.
 - [ ] Loopback interface and the stack beneath it: ARP, IPv4 with checksums,  
   ICMP echo, UDP, and a TCP subset (handshake, in-order data, ACKs,  
   retransmission timer, close).
@@ -406,8 +411,10 @@ loopback, then over QEMU's user-mode network with a virtio-net card.
   `ioctl`.
 - [ ] `busybox ping` and a plain HTTP `GET` via `wget` against a host service.
 
-**Acceptance.** `NET-LOOPBACK-OK`, `NET-VIRTIO-OK` and `NET-TCP-OK`;  
-`ping 10.0.2.2` succeeds and a small HTTP object is fetched inside QEMU.
+**Acceptance.** `NET-LOOPBACK-OK` and `HAKU64-NET-OK` are met, as are
+`USER-NET-OK`/`HAKU64-USER-NET-OK` for socket calls from ring 3 on loopback.
+Still open: `NET-VIRTIO-OK` and `NET-TCP-OK` — ARP and a virtio-net driver,
+configuration, and `ping`/`wget` against a host service.
 
 ## 7. Hardening
 

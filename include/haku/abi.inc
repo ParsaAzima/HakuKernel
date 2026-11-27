@@ -127,6 +127,7 @@
 %define HAKU_SYS_GETRANDOM 355
 %define HAKU_SYS_GETCPU     323
 %define HAKU_SYS_RSEQ      386
+%define HAKU_SYS_SOCKETCALL 102
 
 %define HAKU_E2BIG         7
 %define HAKU_ENOENT        2

@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "idt.h"
+#include "net.h"
 #include "scheduler.h"
 #include "sync.h"
 
@@ -25,7 +26,8 @@ typedef enum {
     VFS_OFD_FILE,
     VFS_OFD_DIR,
     VFS_OFD_DEVICE,
-    VFS_OFD_PIPE
+    VFS_OFD_PIPE,
+    VFS_OFD_SOCKET
 } vfs_ofd_kind_t;
 
 typedef struct {
@@ -38,6 +40,7 @@ typedef struct {
     uint32_t dir_index; /* enumeration cursor, when kind == DIR */
     char dir_path[VFS_PATH_MAX]; /* canonical path, when kind == DIR */
     uint32_t pipe;      /* pipe index, when kind == PIPE */
+    uint32_t socket;    /* socket id, when kind == SOCKET */
     uint32_t refs;
     uint32_t mount_index; /* mount this description was opened through */
     int used;
@@ -258,6 +261,8 @@ static int32_t ofd_release(vfs_ofd_t *ofd) {
             irqflags_t flags = irq_lock();
             pipe_drop_end(ofd->pipe, ofd->accmode != VFS_O_RDONLY);
             irq_unlock(flags);
+        } else if (ofd->kind == VFS_OFD_SOCKET) {
+            (void)net_close((int)ofd->socket);
         }
         memset(ofd, 0, sizeof(*ofd));
     }
@@ -826,6 +831,11 @@ int32_t vfs_read(uint32_t pid, uint32_t fd, void *buffer, uint32_t count) {
         mutex_unlock(&vfs_lock);
         return pipe_read(pipe, status, buffer, count);
     }
+    if (ofd->kind == VFS_OFD_SOCKET) {
+        int socket = (int)ofd->socket;
+        mutex_unlock(&vfs_lock);
+        return net_recv(socket, buffer, count);
+    }
     if (ofd->kind == VFS_OFD_DEVICE) {
         /* Devices may block (console input), so the VFS lock is dropped
          * before calling them. */
@@ -867,6 +877,11 @@ int32_t vfs_write(uint32_t pid, uint32_t fd, const void *buffer,
         uint32_t status = ofd->status;
         mutex_unlock(&vfs_lock);
         return pipe_write(pipe, status, buffer, count);
+    }
+    if (ofd->kind == VFS_OFD_SOCKET) {
+        int socket = (int)ofd->socket;
+        mutex_unlock(&vfs_lock);
+        return net_send(socket, buffer, count);
     }
     if (ofd->kind == VFS_OFD_FILE &&
         mount_read_only(&mounts[ofd->mount_index])) {
@@ -1382,6 +1397,79 @@ int32_t vfs_pipe(uint32_t pid, uint32_t *fds) {
     return 1;
 }
 
+/* Install a new socket in the fd table. Socket descriptors are ordinary
+ * descriptors from fd 3 up: read/write/close/poll dispatch through the same
+ * ofd table, so a socket can be dup'd, inherited across fork and redirected
+ * like any other handle. */
+int32_t vfs_socket(uint32_t pid, int domain, int type, int protocol) {
+    int socket;
+    int ofd_index;
+    uint32_t fd;
+
+    if (!pid_valid(pid)) return -VFS_EINVAL;
+    socket = net_socket(domain, type, protocol);
+    if (socket < 0) return -VFS_EINVAL;
+    mutex_lock(&vfs_lock);
+    for (fd = VFS_FIRST_FILE_FD; fd < VFS_FD_LIMIT; fd++)
+        if (!fd_table(pid)[fd].used) break;
+    ofd_index = fd < VFS_FD_LIMIT ? ofd_alloc() : -1;
+    if (ofd_index < 0) {
+        mutex_unlock(&vfs_lock);
+        (void)net_close(socket);
+        return -VFS_EMFILE;
+    }
+    memset(&ofd_table[ofd_index], 0, sizeof(ofd_table[ofd_index]));
+    ofd_table[ofd_index].kind = VFS_OFD_SOCKET;
+    ofd_table[ofd_index].socket = (uint32_t)socket;
+    ofd_table[ofd_index].accmode = VFS_O_RDWR;
+    ofd_table[ofd_index].refs = 1;
+    ofd_table[ofd_index].used = 1;
+    fd_table(pid)[fd].ofd = (uint32_t)ofd_index;
+    fd_table(pid)[fd].used = 1;
+    mutex_unlock(&vfs_lock);
+    return (int32_t)fd;
+}
+
+/* Install an already-created socket (the child of accept()) in the fd table. */
+int32_t vfs_adopt_socket(uint32_t pid, int socket) {
+    int ofd_index;
+    uint32_t fd;
+
+    if (!pid_valid(pid) || socket < 0) return -VFS_EINVAL;
+    mutex_lock(&vfs_lock);
+    for (fd = VFS_FIRST_FILE_FD; fd < VFS_FD_LIMIT; fd++)
+        if (!fd_table(pid)[fd].used) break;
+    ofd_index = fd < VFS_FD_LIMIT ? ofd_alloc() : -1;
+    if (ofd_index < 0) {
+        mutex_unlock(&vfs_lock);
+        return -VFS_EMFILE;         /* the caller closes the child socket */
+    }
+    memset(&ofd_table[ofd_index], 0, sizeof(ofd_table[ofd_index]));
+    ofd_table[ofd_index].kind = VFS_OFD_SOCKET;
+    ofd_table[ofd_index].socket = (uint32_t)socket;
+    ofd_table[ofd_index].accmode = VFS_O_RDWR;
+    ofd_table[ofd_index].refs = 1;
+    ofd_table[ofd_index].used = 1;
+    fd_table(pid)[fd].ofd = (uint32_t)ofd_index;
+    fd_table(pid)[fd].used = 1;
+    mutex_unlock(&vfs_lock);
+    return (int32_t)fd;
+}
+
+/* The socket id behind a descriptor, for the socket-specific syscalls. */
+int32_t vfs_socket_id(uint32_t pid, uint32_t fd) {
+    vfs_ofd_t *ofd;
+
+    mutex_lock(&vfs_lock);
+    ofd = fd_ofd(pid, fd);
+    if (!ofd || ofd->kind != VFS_OFD_SOCKET) {
+        mutex_unlock(&vfs_lock);
+        return -VFS_EBADF;
+    }
+    mutex_unlock(&vfs_lock);
+    return (int32_t)ofd->socket;
+}
+
 int32_t vfs_dup_min(uint32_t pid, uint32_t fd, uint32_t minfd) {
     vfs_ofd_t *ofd;
     uint32_t newfd;
@@ -1497,6 +1585,11 @@ uint32_t vfs_poll_events(uint32_t pid, uint32_t fd, int for_write) {
         irq_unlock(irq_flags);
         mutex_unlock(&vfs_lock);
         return events;
+    }
+    if (ofd->kind == VFS_OFD_SOCKET) {
+        uint32_t pending = net_socket_rx_pending((int)ofd->socket);
+        mutex_unlock(&vfs_lock);
+        return for_write ? HAKU_POLLOUT : (pending ? HAKU_POLLIN : 0);
     }
     if (ofd->kind == VFS_OFD_DIR) {
         mutex_unlock(&vfs_lock);

@@ -592,6 +592,11 @@ userland; conformance is not a goal. What exists, by area:
   timestamps are not stored), and
   `chmod`/`chown`/`fchmod`/`fchown` (accepted,
   nothing to change).
+- **Network:** `socket`, `bind`, `connect`, `listen`, `accept`, `send`,
+  `recv`, `sendto`, `recvfrom` and `shutdown` for `AF_INET` with `SOCK_STREAM`
+  and `SOCK_DGRAM`; `read`/`write`/`close`/`poll` also dispatch on socket
+  descriptors. See [networking](networking.md) for the loopback stack, the
+  per-architecture entry points and its limits.
 - **Time:** `gettimeofday`, `nanosleep`.
 - **Modules:** `init_module` (packed `.hkm` image, params ignored; the module
   may register a device and mount a filesystem while its init hook runs),
@@ -601,9 +606,11 @@ userland; conformance is not a goal. What exists, by area:
 
 Deliberately absent: job-control stop/continue states (the group and session
 calls are real, but stop signals still end a process), hard links, file-backed
-mappings, `socket`, a user-facing `mount` (users cannot reparent the boot
-namespace; loadable modules mount their own prefix during init), and
-networking. A module filesystem is read through `read`, `lseek`, `pread`,
+mappings and a user-facing `mount` (users cannot reparent the boot namespace;
+loadable modules mount their own prefix during init). Networking currently
+stops at the loopback IPv4 subset: there is no ARP, no NIC driver, no DHCP or
+interface configuration call, and no `sendmsg`/`recvmsg`. A module filesystem
+is read through `read`, `lseek`, `pread`,
 `stat`, `getdents64` and the `*at` calls at ring 3 on both ports; it has no
 page cache of its own and cannot be mapped.
 `clone`-created threads are present: a thread shares the caller's address

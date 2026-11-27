@@ -21,6 +21,7 @@ describe how both are built and how they work in detail.
 | [x86-64 C library](libc64.md) | `user/lib64`: the Microsoft x64 ABI decision, the `_start` stack image, the implemented call set, the `/INIT.ELF` self-test, and its deliberate limits. |
 | [Terminal, display, and input](terminal.md) | Console backends, keyboard input, the kernel log display latch, and panic/crash reporting. |
 | [Storage and filesystems](storage.md) | ATA PIO, FAT12, the VFS layer, the boot namespace, and why the filesystem is deliberately small. |
+| [Networking](networking.md) | The shared IPv4 stack, loopback framing and bounded tables, socket descriptors on both ports, the user ABI, and what is still absent (ARP, a NIC driver, DHCP). |
 | [Kernel internals](kernel-internals.md) | Locking primitives, the sector cache, ELF32/ELF64 program loading, Haku module packing and loading on both architectures, and the `lld-link` + `tools/pe2bin.py` build strategy. |
 | [Project layout](project-layout.md) | Where sources, build outputs, and generated artifacts live. |
 | [Troubleshooting](troubleshooting.md) | The build and boot failures that come up most often, and what causes them. |

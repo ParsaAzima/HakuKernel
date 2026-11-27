@@ -1,4 +1,5 @@
 #include <haku/haku.h>
+#include <haku/socket.h>
 
 static int failures;
 
@@ -1225,6 +1226,69 @@ static void test_thread_errno(void) {
         printf("USER-ERRNO-THREAD-OK: per-thread errno\n");
 }
 
+static unsigned short net_swap16(unsigned short value) {
+    return (unsigned short)((value >> 8) | (value << 8));
+}
+
+/* Exercise the socket ABI from ring 3: the loopback stack accepts a TCP
+ * connect and carries a datagram through bind/sendto/recvfrom. */
+static void test_network(void) {
+    struct sockaddr_in address;
+    unsigned char payload[8] = {'H', 'a', 'k', 'u', 'S', 'o', 'c', 'k'};
+    unsigned char buffer[32];
+    unsigned int length = sizeof(address);
+    int server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int accepted;
+    int datagram_server;
+    int datagram_client;
+    int count;
+
+    expect(server >= 0 && client >= 0, "socket");
+    if (server < 0 || client < 0) return;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = net_swap16(9100);
+    address.sin_addr.s_addr = 0x0100007Fu;   /* 127.0.0.1, network order */
+    expect(bind(server, (struct sockaddr *)&address, length) == 0, "bind");
+    expect(listen(server, 2) == 0, "listen");
+    expect(connect(client, (struct sockaddr *)&address, length) == 0,
+           "connect");
+    accepted = accept(server, (struct sockaddr *)&address, &length);
+    expect(accepted >= 0, "accept");
+    if (accepted >= 0) {
+        expect(send(client, payload, sizeof(payload), 0) ==
+                   (int)sizeof(payload), "send");
+        count = recv(accepted, buffer, sizeof(buffer), 0);
+        expect(count == (int)sizeof(payload) &&
+               memcmp(buffer, payload, count) == 0, "recv");
+        close(accepted);
+    }
+    close(client);
+    close(server);
+
+    datagram_server = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    datagram_client = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    expect(datagram_server >= 0 && datagram_client >= 0, "dgram socket");
+    if (datagram_server >= 0 && datagram_client >= 0) {
+        memset(&address, 0, sizeof(address));
+        address.sin_family = AF_INET;
+        address.sin_port = net_swap16(9101);
+        address.sin_addr.s_addr = 0x0100007Fu;
+        expect(bind(datagram_server, (struct sockaddr *)&address,
+                    sizeof(address)) == 0, "dgram bind");
+        expect(sendto(datagram_client, payload, sizeof(payload), 0,
+                      (struct sockaddr *)&address, sizeof(address)) ==
+                   (int)sizeof(payload), "sendto");
+        count = recvfrom(datagram_server, buffer, sizeof(buffer), 0,
+                         (struct sockaddr *)&address, &length);
+        expect(count == (int)sizeof(payload) &&
+               memcmp(buffer, payload, count) == 0, "recvfrom");
+        close(datagram_client);
+        close(datagram_server);
+    }
+}
+
 int main(void) {
     char buffer[64];
     char copy[32];
@@ -1823,11 +1887,14 @@ int main(void) {
     test_haku_module();
     test_haku_device_module();
     test_haku_romfs_module();
+    test_network();
 
     if (failures) {
         printf("USER-LIB-FAIL: %d checks failed\n", failures);
         return 1;
     }
+    printf("USER-NET-OK: socket bind listen accept send recv sendto recvfrom "
+           "on loopback\n");
     printf("USER-FS-ABI-OK: openat getdents64 chdir pipe poll select fcntl "
            "termios _llseek readv writev set_tid_address\n");
     printf("USER-SIGNAL-OK: kill tkill tgkill sigaction sigprocmask\n");

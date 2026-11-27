@@ -164,6 +164,8 @@
 #define HAKU_SYS_GETRANDOM 355u
 #define HAKU_SYS_GETCPU     323u
 #define HAKU_SYS_RSEQ      386u
+/* Linux i386 multiplexes every socket call through sys_socketcall(102). */
+#define HAKU_SYS_SOCKETCALL 102u
 
 /* Process-creation flags (Linux). clone(2) supports the fork-like case and
  * the thread cases: CLONE_VM shares the address space, CLONE_FILES shares
