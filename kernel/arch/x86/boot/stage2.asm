@@ -23,9 +23,9 @@
 KERNEL_LOAD_SEG    equ 0x1000     ; kernel destination = 0x1000:0x0000
 KERNEL_LOAD_OFF    equ 0x0000     ;   = linear 0x10000 (link.exe /BASE:0x10000)
 %ifndef KERNEL_SECTORS
-%define KERNEL_SECTORS 896        ; maximum 448 KiB, ending below 0x80000
+%define KERNEL_SECTORS 960        ; maximum 480 KiB, ending below 0x88000
 %endif
-KERNEL_MAX_SECTORS equ 896        ; leave 64 KiB below the bootstrap stack
+KERNEL_MAX_SECTORS equ 960        ; leave 32 KiB below the bootstrap stack
 KERNEL_FIRST_SECTOR equ 10        ; 1 + 8 stage-2 sectors + 1 (mkimg cross-checks)
 SECTORS_PER_TRACK  equ 18
 HEADS              equ 2

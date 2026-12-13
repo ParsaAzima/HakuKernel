@@ -27,6 +27,7 @@
 #include "haku/abi.h"
 #include "haku_module.h"
 #include "net.h"
+#include "virtio_net.h"
 #include "procfs64.h"
 #include "vfs64.h"
 
@@ -1929,6 +1930,22 @@ void kernel64_main(void) {
      * interface carries ICMP echo, UDP and TCP entirely inside the kernel. */
     if (!net_self_test()) k64_fail("loopback network self-test");
     k64_puts("HAKU64-NET-OK: ICMP echo, UDP datagram and TCP stream on lo\r\n");
+    /* A machine without a virtio NIC is valid: the driver reports absence
+     * and the marker becomes a skip rather than a failure. */
+    if (virtio_net_init()) {
+        int link = virtio_net_self_test();
+        u32 tx = 0, rx = 0;
+
+        virtio_net_stats(&tx, &rx);
+        if (link < 0) k64_fail("virtio-net link self-test");
+        k64_puts("HAKU64-VIRTIO-OK: PCI virtio-net, ARP and ICMP echo, tx=");
+        k64_dec(tx);
+        k64_puts(" rx=");
+        k64_dec(rx);
+        k64_puts("\r\n");
+    } else {
+        k64_puts("HAKU64-VIRTIO-SKIP: no virtio-net PCI device\r\n");
+    }
     if (!test_module_fs_release())
         k64_fail("module filesystem unload self-test");
     if (!test_disk_note()) k64_fail("FAT12 disk write self-test");

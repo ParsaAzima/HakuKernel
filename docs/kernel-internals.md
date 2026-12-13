@@ -282,8 +282,8 @@ MSVC-specific relocations, so we let the **real linker** do its job:
 then the Python script only copies section bytes to their RVA — zero
 relocation math on our side, zero MSVC quirks to chase. The reported
 `ENTRY=` address and exact padded kernel sector count are passed to stage 2.
-The stage-2 CHS loop reads track-bounded chunks into the 448 KiB load window,
-leaving 64 KiB below it for the bootstrap stack; `mkimg.py` enforces both
+The stage-2 CHS loop reads track-bounded chunks into the 480 KiB load window,
+leaving 32 KiB below the bootstrap stack at `0x90000`; `mkimg.py` enforces both
 the memory and floppy-image limits. A chunk is also clamped so an INT 13h
 transfer never crosses a 64 KiB DMA boundary; when that clamp shortens a
 read, the loop advances the sector within the current track instead of

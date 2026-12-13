@@ -9,7 +9,7 @@ Haku/
   kernel/
     arch/x86/
       boot/             stage1.asm + stage2.asm: 16-bit boot sector and CHS
-                        kernel loader (up to 448 KiB) → A20 → GDT → protected mode
+                        kernel loader (up to 480 KiB) → A20 → GDT → protected mode
       kernel/           entry.asm + isr.asm: 32-bit entry, interrupt stubs,
                         GDT/TSS load, ring-3 transition + syscalls
                         cpu/gdt/idt/pic/pit/kbd: port I/O, descriptor tables,
@@ -92,6 +92,12 @@ Haku/
       initramfs/        cpio.c/.h: cpio "newc" unpacker into the VFS
       vfs/              vfs.c/.h: fs-independent descriptors, mount table
       test/             fs_test.c/.h: kernel-side filesystem self-tests
+    net/                net.c/.h: the shared IPv4/ARP/ICMP/UDP/TCP stack,
+                        loopback interface and socket table
+                        virtio_net.c/.h: virtio 1.0 net driver, split
+                        virtqueues, ARP/ICMP link self-test; the per-port
+                        MMIO and DMA hooks live in arch/x86/kernel/virtio32.c
+                        and arch/x86_64/kernel/virtio64.c
     kernel/             kernel_main.c: kernel startup
                         scheduler.c/.h: scheduler + per-process usage counters
                         sync.c/.h: mutex/spinlock/IRQ-save locks + rules

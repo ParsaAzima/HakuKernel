@@ -220,6 +220,95 @@ def monitor_cmd(port, cmds, timeout=5):
     return b"".join(out)
 
 
+def _ipv4_checksum(data):
+    """Standard IPv4/ICMP checksum over big-endian 16-bit words."""
+    if len(data) & 1:
+        data += b"\0"
+    total = sum((data[i] << 8) | data[i + 1] for i in range(0, len(data), 2))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def start_virtio_link(port_out=5560, port_in=5561):
+    """Host-side endpoint for the guest's virtio-net link self-test.
+
+    QEMU's `socket,udp=` backend hands the test harness a frame as a 2-byte
+    EtherType followed by the Layer-2 payload (the MAC addresses are added on
+    the way back into the guest). Answering ARP and ICMP here makes the boot
+    marker prove a real PCI DMA round-trip without depending on the quirks of
+    QEMU's user-mode slirp on a particular host.
+    """
+    import socket
+    import threading
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", port_out))
+    except OSError as e:
+        log(f"(virtio link responder unavailable: {e})")
+        sock.close()
+        return None
+    sock.settimeout(0.5)
+    guest = ("127.0.0.1", port_in)
+    stop = threading.Event()
+
+    def reply_arp(payload):
+        if len(payload) < 28 or payload[6:8] != b"\0\1":   # request only
+            return None
+        sha, sip, tip = payload[8:14], payload[14:18], payload[24:28]
+        mac = bytes([0x52, 0x55, tip[0], tip[1], tip[2], tip[3]])
+        return (b"\x08\x06" + b"\0\1\x08\0\x06\x04\0\2" + mac + tip +
+                sha + sip)
+
+    def reply_icmp(payload):
+        if len(payload) < 28 or payload[9] != 1 or payload[12:16] != b"\n\0\2\17":
+            return None
+        icmp = bytearray(payload[20:])
+        if icmp[0] != 8:
+            return None
+        icmp[0] = 0                    # echo reply
+        icmp[2:4] = b"\0\0"
+        checksum = _ipv4_checksum(bytes(icmp))
+        icmp[4:6] = bytes([checksum >> 8, checksum & 0xFF])
+        ip = bytearray(20)
+        ip[0] = 0x45
+        total = len(ip) + len(icmp)
+        ip[2:4] = bytes([total >> 8, total & 0xFF])
+        ip[4:6] = b"\x12\x34"
+        ip[8] = 64
+        ip[9] = 1
+        ip[12:16] = payload[12:16]     # guest address
+        ip[16:20] = b"\n\0\2\2"        # 10.0.2.2, the virtual router
+        ip[10:12] = b"\0\0"
+        checksum = _ipv4_checksum(bytes(ip))
+        ip[10:12] = bytes([checksum >> 8, checksum & 0xFF])
+        return b"\x08\0" + bytes(ip) + bytes(icmp)
+
+    def serve():
+        while not stop.is_set():
+            try:
+                data, _ = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 2:
+                continue
+            frame = (reply_arp(data[2:]) if data[:2] == b"\x08\x06" else
+                     reply_icmp(data[2:]) if data[:2] == b"\x08\0" else None)
+            if frame:
+                try:
+                    sock.sendto(frame, guest)
+                except OSError:
+                    break
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return stop
+
+
 def take_screenshot(port, path):
     """Ask QEMU's human monitor for a PPM screenshot (best effort)."""
     blob = monitor_cmd(port, [f"screendump {path}"])
@@ -692,7 +781,8 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 os.path.join(ROOT, "kernel", "drivers", "fbcon.c"),
                 os.path.join(ROOT, "kernel", "drivers", "font_terminus.c"),
                 os.path.join(ROOT, "kernel", "fs", "fat12", "fat12.c"),
-                os.path.join(ROOT, "kernel", "net", "net.c")]
+                os.path.join(ROOT, "kernel", "net", "net.c"),
+                os.path.join(ROOT, "kernel", "net", "virtio_net.c")]
     if not sources:
         sys.exit("no kernel/arch/x86_64/**/*.c files found")
     run([nasm, "-f", "win64", entry_asm, "-o", entry_obj])
@@ -869,6 +959,20 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
             "-drive", f"file={fs_img},format=raw,if=ide,"
                       "index=0,media=disk,cache=writethrough",
             "-boot", "order=a", "-no-reboot"]
+    link_stop = None
+    if mode == "headless":
+        # The loopback stack needs no hardware; the virtio-net marker proves
+        # the same IPv4 code over a real PCI NIC. A local UDP endpoint answers
+        # ARP and ICMP on QEMU's socket backend so the round-trip is
+        # deterministic on every host (slirp is not always cooperative).
+        link_stop = start_virtio_link()
+        if link_stop:
+            base += ["-device", "virtio-net-pci,netdev=hn0",
+                     "-netdev", "socket,id=hn0,"
+                     "udp=127.0.0.1:5560,localaddr=127.0.0.1:5561"]
+        # If the endpoint could not bind (another run is using the ports),
+        # attach no NIC at all: the kernel then reports HAKU64-VIRTIO-SKIP
+        # instead of failing a link nobody is answering.
     if mode == "build":
         log("x64 build ready: haku64.img + build/haku64_fs.img (not booted)")
         return
@@ -960,6 +1064,8 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
     monitor_cmd(mon_port, [f"screendump {ppm}"])
     proc.kill()
     proc.wait()
+    if link_stop:
+        link_stop.set()
     with open(serial, errors="replace") as f:
         content = f.read()
     log("--- serial log (x64) ---")
@@ -1020,7 +1126,7 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 "HAKU64-USER-MODULE-OK",
                 "HAKU64-MODULE-UNLOAD-OK", "HAKU64-LIBC-OK",
                 "HAKU64-NET-OK", "HAKU64-USER-NET-OK",
-                "HAKU64-SELFTEST-OK"]
+                "HAKU64-VIRTIO-OK", "HAKU64-SELFTEST-OK"]
     ap64_markers = ["HAKU64-AP-CPU: running on 1",
                     "HAKU64-AP-TLS-OK", "HAKU64-AP-SIGNAL-OK",
                     "HAKU64-AP-SCHED-OK", "HAKU64-AP-EXIT-OK",
@@ -1033,6 +1139,11 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
         # A uniprocessor run reports the two SMP scheduling tests as skipped,
         # and the AP markers cannot appear at all.
         required = [m for m in required if not m.startswith("HAKU64-SMP")]
+    if not link_stop:
+        # The host-side ARP/ICMP endpoint could not bind, so no NIC was
+        # attached and the driver reports absence instead of failing.
+        required = [m for m in required if m != "HAKU64-VIRTIO-OK"]
+        required.append("HAKU64-VIRTIO-SKIP: no virtio-net PCI device")
     if mode == "probe":
         # The probe replaces the library self-test as /INIT.ELF; only the boot
         # markers, its clean exit and the caller's expectations matter. The
@@ -1599,6 +1710,15 @@ def main():
             "-drive", f"file={filesystem_image},format=raw,if=ide,index=0,media=disk",
             "-drive", f"file={spare_image},format=raw,if=ide,index=2,media=disk",
             "-boot", "order=a", "-no-reboot"]
+    link_stop = None
+    if mode == "headless":
+        # Same deterministic PCI-NIC link as the x64 headless check: the
+        # local UDP endpoint answers ARP and ICMP for the boot self-test.
+        link_stop = start_virtio_link()
+        if link_stop:
+            disk += ["-device", "virtio-net-pci,netdev=hn0",
+                     "-netdev", "socket,id=hn0,"
+                     "udp=127.0.0.1:5560,localaddr=127.0.0.1:5561"]
     # CPU exception trace: shows every #GP/#PF/triple-fault with EIP.
     trace = ["-d", "int,cpu_reset", "-D", os.path.join(BUILD, "qemu.log")]
     if mode == "run":
@@ -1709,6 +1829,8 @@ def main():
                 log(f"screenshot: {shot}")
             proc.kill()
             proc.wait()
+        if link_stop:
+            link_stop.set()
         time.sleep(0.5)
         if not os.path.exists(serial):
             sys.exit("no serial output captured")
@@ -1833,6 +1955,7 @@ def main():
             "TERMINAL-OK",   # terminal/display abstraction selected a backend
             "TERMINAL-CSI-OK", # ESC[6n consumed and answered on stdin
             "NET-LOOPBACK-OK", # ICMP echo, UDP and TCP over the loopback stack
+            "NET-VIRTIO-OK",  # ARP and ICMP over a real PCI virtio NIC
             "USER-NET-OK",   # socket syscalls from ring 3 on loopback
             "T+1s",          # hardware timer IRQs arriving
             "T+2s",
@@ -1843,6 +1966,11 @@ def main():
                         "INIT-READ-OK name=init", "USERMODE-ENTER"] + expectations
         else:
             expected = headless_expected
+        if mode == "headless" and not link_stop:
+            # No host-side ARP/ICMP endpoint means no NIC was attached; the
+            # kernel reports the device as absent and the run skips the link.
+            expected = [m for m in expected if m != "NET-VIRTIO-OK"]
+            expected.append("NET-VIRTIO-SKIP: no virtio-net PCI device")
         missing = [m for m in expected if m not in content]
         if "EXECVE-FAIL" in content:
             missing.append("successful execve did not return an error")

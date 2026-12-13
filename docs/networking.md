@@ -4,11 +4,12 @@
 
 Haku has one IPv4 stack, compiled into both the x86-64 and i386 kernels from
 `kernel/net/net.c`. It is deliberately freestanding: a fixed interface table,
-a fixed packet pool and a fixed socket table, with no allocator, no timer
-callback and no IRQ work on the loopback path. A future NIC driver will hand
-complete Ethernet frames to `net_receive()` from its interrupt handler and
-call `net_transmit()` from its TX path; the same IPv4/ICMP/UDP/TCP handlers
-will serve both loopback and a real card.
+a fixed packet pool and a fixed socket table, with no allocator and no timer
+callback. A virtio-net driver (`kernel/net/virtio_net.c`, with per-port MMIO
+and DMA hooks in `virtio32.c`/`virtio64.c`) hands complete Ethernet frames to
+`net_receive()` and takes outbound frames from the stack's interface transmit
+hook; the same IPv4/ARP/ICMP/UDP/TCP handlers serve both loopback and the
+card.
 
 ## What the stack carries
 
@@ -24,13 +25,40 @@ protocol path. The stack implements:
 - a synchronous TCP subset: `connect` against a listening socket creates a
   peer pair, and `send`/`recv` move in-order payload bytes; there is no
   retransmission timer, window management or `TIME_WAIT` state yet;
-- ARP is not implemented — a real Ethernet NIC cannot be attached until it
-  is.
+- ARP request/reply with a four-entry neighbour cache, used only by a real
+  interface: loopback has no link address and keeps a zero MAC.
 
 The tables are bounded: `NET_MAX_IFACES` 4, `NET_MAX_SOCKETS` 16,
 `NET_MAX_BACKLOG` 4, `NET_PKT_SIZE` 1536 and `NET_PKT_COUNT` 32. A full pool
 drops packets instead of allocating; statistics are available through
 `net_stat_packets()` and `net_stat_dropped()`.
+
+## The virtio-net link
+
+`virtio_net_init()` walks PCI bus 0 for vendor `0x1AF4` (device `0x1000` or
+the modern `0x1041`), enables I/O, memory and bus-master access, and reads the
+virtio 1.0 vendor capabilities for the common, notify and device
+configuration regions. Only the modern layout is accepted, so a legacy
+transitional device that offers no vendor capabilities is reported as absent.
+The BARs are mapped uncached by the port hook (`paging_mmio_map` on i386,
+`paging64_map_device_page` on x86-64); the common driver never touches a
+BAR through the direct map, because write-back caching would hide both its
+own available-ring writes and the device's used-ring writes.
+
+Two split virtqueues are used, one ring page each: descriptors at offset 0,
+the available ring at `0x200` and the used ring at `0x400`. RX posts eight
+1536-byte buffers as `VIRTQ_DESC_F_WRITE` descriptors; TX owns one buffer and
+waits for the used entry before returning, so `transmit` never reuses a frame
+the device still holds. The driver polls the used ring (bounded by
+`VQ_POLL_LIMIT`) instead of taking a device interrupt, so it runs from the
+boot self-test on both ports without depending on PCI interrupt routing; an
+IRQ path is future work. Descriptors and ring entries carry physical
+addresses, obtained through the port's contiguous-page allocator.
+
+The interface is registered as `eth0` with the static address QEMU's user-mode
+network hands out: `10.0.2.15/24`, gateway `10.0.2.2`, MAC read from the
+device configuration when `VIRTIO_NET_F_MAC` is offered. Configuration is
+deliberately static for now; there is no DHCP or `/etc/network` reader.
 
 ## Sockets as descriptors
 
@@ -79,14 +107,22 @@ protocols fail with `-EINVAL`, and a bad descriptor with `-EBADF`.
 The boot self-test (`net_self_test()` in `kernel/net/net.c`) proves ICMP
 echo, a UDP datagram and a TCP connect/send/recv/close on loopback with no
 userland involved; it produces `NET-LOOPBACK-OK` on i386 and `HAKU64-NET-OK`
-on x86-64. The user-library tests (`user/tests/libtest.c` and
-`user/tests/init64.c`) exercise the syscall path end to end — TCP
-bind/listen/connect/accept/send/recv and UDP bind/sendto/recvfrom — and print
-`USER-NET-OK` and `HAKU64-USER-NET-OK`. Both markers are required by
-`python build.py headless` on their respective ports.
+on x86-64. The NIC self-test (`virtio_net_self_test()`) clears the loopback
+echo flag, ARPs for the gateway, then sends an ICMP echo request and waits
+for a reply, proving a real PCI DMA round trip; it produces `NET-VIRTIO-OK`
+on i386 and `HAKU64-VIRTIO-OK` on x86-64, and a machine without a virtio
+device reports `NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP` instead of failing.
+The headless build attaches `virtio-net-pci` and answers the guest's ARP and
+ICMP frames from a host-side UDP endpoint (see
+[building](building.md#networking)), so the marker does not depend on a
+particular host's slirp behaviour. The user-library tests
+(`user/tests/libtest.c` and `user/tests/init64.c`) exercise the syscall path
+end to end — TCP bind/listen/connect/accept/send/recv and UDP
+bind/sendto/recvfrom — and print `USER-NET-OK` and `HAKU64-USER-NET-OK`.
+Both markers are required by `python build.py headless` on their respective
+ports.
 
-What is still missing: ARP, a virtio-net PCI driver, interface configuration
-(DHCP or `/etc/network`), an `ifconfig`-style `ioctl` surface, larger TCP
-payloads with retransmission, and userland tools such as `ping` and `wget`
-against a host service. Until a NIC driver exists, all traffic stays inside
-the loopback interface.
+What is still missing: interface configuration (DHCP or `/etc/network`), an
+`ifconfig`-style `ioctl` surface, a device interrupt path instead of polling,
+ARP cache aging, larger TCP payloads with retransmission, and userland tools
+such as `ping` and `wget` against a host service.

@@ -69,6 +69,13 @@ The build and boot failures that come up most often, and what causes them.
   rejected. Cache-line-aligned data (the per-CPU blocks) is stored with
   `align(16)` and rounded up once at run time instead
   (`percpu_align` in `percpu64.c`, `percpu_init_bsp` in `percpu.c`).
-- **kernel exceeds 448 KiB** — the stage-2 loader deliberately stops below
-  the bootstrap stack. Move to a memory-backed or later-stage loading design
-  before increasing this limit.
+- **kernel exceeds 480 KiB** — the stage-2 loader deliberately stops 32 KiB
+  below the bootstrap stack at `0x90000`. Keep future additions small enough
+  to stay inside that window, or move to a later-stage loading design.
+- **`NET-VIRTIO-FAIL` / `HAKU64-VIRTIO-FAIL`, or the marker is a skip** — the
+  headless harness answers ARP and ICMP over UDP `127.0.0.1:5560` and gives
+  QEMU local port 5561. If a previous QEMU or another build still owns them,
+  the responder cannot bind and the build attaches no NIC, so the expected
+  marker becomes `NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP`. Stop the other run,
+  or check that a local firewall is not dropping UDP loopback. A real link
+  does not need the responder when the stack is driven by hand.

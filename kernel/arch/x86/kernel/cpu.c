@@ -17,6 +17,14 @@ void outw(uint16_t port, uint16_t val) {
     }
 }
 
+void outl(uint16_t port, uint32_t val) {
+    __asm {
+        mov dx, port
+        mov eax, val
+        out dx, eax
+    }
+}
+
 uint8_t inb(uint16_t port) {
     uint8_t value;
     __asm {

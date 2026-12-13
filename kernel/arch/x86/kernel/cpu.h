@@ -14,6 +14,7 @@ typedef unsigned int   size_t;
 /* x86 port I/O (MSVC __asm, 32-bit only). */
 void outb(uint16_t port, uint8_t val);
 void outw(uint16_t port, uint16_t val);
+void outl(uint16_t port, uint32_t val);
 uint8_t inb(uint16_t port);
 uint16_t inw(uint16_t port);
 /* Bulk port read: `count` words from `port` into memory in one `rep insw`. */

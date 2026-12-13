@@ -25,6 +25,7 @@ uint8_t inb(uint16_t port);
 uint16_t inw(uint16_t port);
 void inw_string(uint16_t port, void *destination, uint32_t count);
 void io_wait(void);
+void cpu_pause(void);
 
 void *memset(void *dst, int c, size_t n);
 void *memcpy(void *dst, const void *src, size_t n);

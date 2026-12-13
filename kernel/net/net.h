@@ -3,9 +3,10 @@
  * The stack is deliberately bounded: a fixed interface table, a fixed packet
  * pool and a fixed socket table. No allocator, no timer callback and no IRQ
  * work is needed for the loopback path, which is what the boot self-tests
- * use. A real device driver (virtio-net) calls net_receive() from its IRQ
- * handler and net_transmit() from itsTX path; the same protocol code handles
- * both.
+ * use. A real device driver (virtio-net) hands received frames to
+ * net_receive() from its polled RX path and takes outbound frames through the
+ * interface's transmit hook; the same protocol code handles both. The driver
+ * could also be called from an interrupt once one is wired up.
  *
  * Addresses are stored in network byte order, exactly as they appear on the
  * wire. The helpers net_htons/net_htonl do the byte swap on these little
@@ -87,6 +88,15 @@ uint32_t net_socket_state(int id);
 uint32_t net_socket_rx_pending(int id);
 uint32_t net_stat_packets(void);
 uint32_t net_stat_dropped(void);
+
+/* Link-layer helpers for a real NIC: issue an ARP request for an IPv4
+ * neighbour, read a resolved MAC from the small ARP cache, and build an
+ * ICMP echo request frame. */
+void net_arp_request(int iface, uint32_t ip);
+uint32_t net_build_icmp_echo(int iface, uint32_t destination, uint8_t *frame);
+void net_clear_echo_reply(void);
+int net_arp_resolved(int iface, uint32_t ip, uint8_t *mac);
+uint32_t net_echo_reply_seen(void);
 
 /* Boot self-test: ICMP echo, UDP datagram and a TCP connect/send/recv/close
  * over loopback. Returns 1 when every step worked. */

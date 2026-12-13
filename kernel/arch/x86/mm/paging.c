@@ -253,7 +253,8 @@ void *paging_temp_map(uint32_t phys, uint32_t pages) {
     for (i = 0; i < count; i++) {
         uint32_t page_phys = base + i * 0x1000u;
         if (page_phys < base) break;   /* wrap at 4 GiB: nothing to map */
-        temp_table[i] = page_phys | PAGE_PRESENT | PAGE_RW;
+        /* Uncached: the same window also maps virtio-net MMIO registers. */
+        temp_table[i] = page_phys | PAGE_PRESENT | PAGE_RW | PAGE_PCD | PAGE_PWT;
         paging_invlpg(PAGING_TEMP_WINDOW + i * 0x1000u);
     }
     /* A previous call may have mapped a second page; leaving the PTE behind
@@ -267,6 +268,27 @@ void *paging_temp_map(uint32_t phys, uint32_t pages) {
     temp_first_phys = base;
     temp_valid = 1;
     return (void *)PAGING_TEMP_WINDOW;
+}
+
+static uint32_t *mmio_table;
+static uint32_t mmio_phys[PAGING_MMIO_SLOTS];
+
+void *paging_mmio_map(uint32_t phys, uint32_t slot) {
+    uint32_t base = phys & 0xFFFFF000u;
+
+    if (slot >= PAGING_MMIO_SLOTS) return 0;
+    if (!mmio_table) {
+        uint32_t table_phys = alloc_page_table();
+        if (!table_phys) return 0;
+        mmio_table = (uint32_t *)PHYS_TO_VIRT(table_phys);
+        DIR[PAGING_MMIO_WINDOW >> 22] = table_phys | PAGE_PRESENT | PAGE_RW;
+    }
+    if (mmio_phys[slot] != base) {
+        mmio_table[slot] = base | PAGE_PRESENT | PAGE_RW | PAGE_PCD | PAGE_PWT;
+        paging_invlpg(PAGING_MMIO_WINDOW + slot * 0x1000u);
+        mmio_phys[slot] = base;
+    }
+    return (void *)(PAGING_MMIO_WINDOW + slot * 0x1000u);
 }
 
 /* The APIC page needs a page table of its own because entry 1019 is outside

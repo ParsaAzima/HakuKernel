@@ -20,6 +20,7 @@
 #include "pit.h"
 #include "gdt.h"
 #include "net.h"
+#include "virtio_net.h"
 #include "smp.h"
 #include "terminal.h"
 #include "usermode.h"
@@ -193,6 +194,24 @@ void kernel_main(void) {
         panic("NET-FAIL: loopback self-test failed");
     klog_log(KLOG_INFO,
              "NET-LOOPBACK-OK: ICMP echo, UDP datagram and TCP stream on lo\n");
+    /* A machine without a virtio NIC is valid: absence is a skip, a failed
+     * link over a present NIC is not. */
+    if (virtio_net_init()) {
+        uint32_t tx = 0, rx = 0;
+
+        if (virtio_net_self_test() < 0)
+            panic("NET-VIRTIO-FAIL: virtio-net link self-test failed");
+        virtio_net_stats(&tx, &rx);
+        if (klog_begin(KLOG_INFO)) {
+            klog_write("NET-VIRTIO-OK: PCI virtio-net, ARP and ICMP, tx=");
+            klog_dec(tx);
+            klog_write(" rx=");
+            klog_dec(rx);
+            klog_write("\n");
+        }
+    } else {
+        klog_log(KLOG_INFO, "NET-VIRTIO-SKIP: no virtio-net PCI device\n");
+    }
 
     klog_log(KLOG_INFO, "input: press one key for the read() test...\n");
     usermode_run();

@@ -23,7 +23,7 @@ Memory map:
 |---|---|
 | `0x6FC0` | VBE handover record from stage2 (`fb_handover_t`, magic `'HFB1'`) read by both arches |
 | `0x7C00` | boot sector (512 B) |
-| `0x10000–0x80000` | kernel load window (up to 448 KiB, linked `/BASE:0x10000 /ALIGN:16`) |
+| `0x10000–0x88000` | kernel load window (up to 480 KiB, linked `/BASE:0x10000 /ALIGN:16`) |
 | `0x7000–0x7240` | E820 map from stage2 (INT 15h, count at `0x6FFC`) |
 | `0x9000–0xC000` | page directory + initial tables (8 MiB supervisor identity map) |
 | `0x1000–0x4000` | x86-64 boot: PML4, PDPT and PD (1 GiB identity map, 2 MiB pages) |
@@ -1136,7 +1136,7 @@ already executable — the 64-bit heap lives in the boot identity map and the
 length fields in the E820 entries. Only complete 4 KiB pages wholly inside
 type-1 usable ranges are admitted; invalid entries and overlapping reserved
 ranges are excluded. The allocator explicitly reserves low boot/firmware
-memory, the kernel's 448 KiB load window, page tables, the boot stack, the
+memory, the kernel's 480 KiB load window, page tables, the boot stack, the
 direct-map tables, the ISA hole, and the 1–4 MiB heap. The pool is sized from
 the memory map instead of a fixed limit: `paging_init` reads the highest
 usable E820 address, rounds it up to a 4 MiB boundary, and maps exactly that

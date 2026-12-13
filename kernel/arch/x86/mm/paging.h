@@ -155,6 +155,12 @@ void paging_destroy_user_space(address_space_t *space);
  * return the window base. Used to read ACPI tables that live above the
  * direct map. The mapping is replaced by the next call. */
 void *paging_temp_map(uint32_t phys, uint32_t pages);
+/* Thirty-six uncached slots for PCI MMIO BARs and DMA pages, outside the
+ * direct map and never copied into a user directory. The first 24 are six
+ * four-page BAR windows; 12 are left for physically contiguous DMA pages. */
+#define PAGING_MMIO_WINDOW  0xFF400000u
+#define PAGING_MMIO_SLOTS   36u
+void *paging_mmio_map(uint32_t phys, uint32_t slot);
 /* Identity map the local APIC page with its uncached attributes. Returns 0
  * when no frame was available for the page table. */
 int paging_map_lapic(void);

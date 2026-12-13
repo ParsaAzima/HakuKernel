@@ -8,6 +8,10 @@
 #include "net.h"
 
 #define ETHERTYPE_IP      0x0800u
+#define ETHERTYPE_ARP     0x0806u
+#define ARP_HARDWARE_ETH  1u
+#define ARP_REQUEST       1u
+#define ARP_REPLY         2u
 #define IPV4_VERSION_IHL  0x45u
 #define IPV4_TTL          64u
 #define TCP_FLAG_FIN      0x01u
@@ -16,6 +20,7 @@
 #define TCP_FLAG_PSH      0x08u
 #define ICMP_ECHO_REQUEST 8u
 #define ICMP_ECHO_REPLY   0u
+#define ICMP_HEADER_BYTES 8u
 
 #define PKT_NONE          0u
 #define INVALID_SOCKET    (-1)
@@ -65,6 +70,15 @@ static net_socket_t sockets[NET_MAX_SOCKETS];
 static uint32_t free_list;
 static uint32_t tx_depth;
 static uint32_t ping_reply_seen;
+static uint32_t echo_reply_seen;
+/* Four neighbours is enough for a self-test that talks to one gateway. The
+ * lookup is a deliberate linear scan over that fixed size: it is shorter than
+ * a hash would be, and the bounds are a compile-time constant. */
+static struct {
+    int used;
+    uint32_t ip;
+    uint8_t mac[6];
+} arp_cache[4];
 static uint32_t stat_packets;
 static uint32_t stat_dropped;
 static int initialised;
@@ -131,25 +145,39 @@ static uint32_t queue_pop(uint32_t *head, uint32_t *tail) {
     return entry;
 }
 
+/* Store the integer in little-endian byte order, so callers can pass a
+ * net_htons()/net_htonl() value and get the network byte order on the wire. */
 static void put16(uint8_t *at, uint16_t value) {
-    at[0] = (uint8_t)(value >> 8);
-    at[1] = (uint8_t)value;
+    at[0] = (uint8_t)value;
+    at[1] = (uint8_t)(value >> 8);
 }
 
 static void put32(uint8_t *at, uint32_t value) {
-    at[0] = (uint8_t)(value >> 24);
-    at[1] = (uint8_t)(value >> 16);
-    at[2] = (uint8_t)(value >> 8);
-    at[3] = (uint8_t)value;
+    for (uint32_t i = 0; i < 4; i++)
+        at[i] = (uint8_t)(value >> (i * 8u));
+}
+
+/* A host-order 32-bit TCP sequence field is big-endian on the wire, unlike an
+ * IPv4 address, which this file stores as the wire bytes in a uint32. Keep
+ * the two conversions separate so neither call site has to remember which
+ * representation its value is in. */
+static void put32_be(uint8_t *at, uint32_t value) {
+    for (uint32_t i = 0; i < 4; i++)
+        at[i] = (uint8_t)(value >> ((3u - i) * 8u));
+}
+
+static uint32_t get32_be(const uint8_t *at) {
+    return ((uint32_t)at[0] << 24) | ((uint32_t)at[1] << 16) |
+           ((uint32_t)at[2] << 8) | at[3];
 }
 
 static uint16_t get16(const uint8_t *at) {
-    return (uint16_t)(((uint16_t)at[0] << 8) | at[1]);
+    return (uint16_t)((uint16_t)at[0] | ((uint16_t)at[1] << 8));
 }
 
 static uint32_t get32(const uint8_t *at) {
-    return ((uint32_t)at[0] << 24) | ((uint32_t)at[1] << 16) |
-           ((uint32_t)at[2] << 8) | at[3];
+    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) |
+           ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);
 }
 
 static int valid_socket(int id) {
@@ -244,6 +272,115 @@ uint32_t net_iface_ip(int iface) {
 uint32_t net_iface_mask(int iface) {
     if (iface < 0 || iface >= (int)NET_MAX_IFACES) return 0;
     return interfaces[iface].mask;
+}
+
+uint32_t net_echo_reply_seen(void) {
+    return echo_reply_seen;
+}
+
+/* The loopback self-test sets this flag; clear it before a real-link test so
+ * an ICMP echo reply from a NIC cannot be confused with the loopback one. */
+void net_clear_echo_reply(void) {
+    echo_reply_seen = 0;
+}
+
+static void frame_ethernet(uint8_t *frame, int iface, uint32_t destination);
+
+/* Fill a complete Ethernet/IPv4/ICMP echo-request frame for a real interface.
+ * All multi-byte fields use this file's network-order helpers, so the bytes
+ * handed to a NIC are valid on the wire. Returns the frame length in bytes. */
+uint32_t net_build_icmp_echo(int iface, uint32_t destination, uint8_t *frame) {
+    uint8_t *ipv4 = frame + 14;
+    uint8_t *icmp = ipv4 + 20;
+    uint32_t length = 20u + ICMP_HEADER_BYTES + 8u;
+
+    if (iface <= 0 || iface >= (int)NET_MAX_IFACES || !frame ||
+        !interfaces[iface].used) return 0;
+    memset(frame, 0, 14u + length);
+    frame_ethernet(frame, iface, destination);
+    icmp[0] = ICMP_ECHO_REQUEST;
+    icmp[4] = 0x12u;
+    icmp[5] = 0x34u;
+    icmp[6] = 0xABu;
+    icmp[7] = 0xCDu;
+    for (uint32_t i = 0; i < 8u; i++) icmp[8u + i] = (uint8_t)('A' + i);
+    put16(icmp + 2, net_htons(net_checksum(icmp, ICMP_HEADER_BYTES + 8u)));
+    ipv4[0] = IPV4_VERSION_IHL;
+    put16(ipv4 + 2, net_htons((uint16_t)length));
+    put16(ipv4 + 4, net_htons(0x1234u));
+    ipv4[8] = IPV4_TTL;
+    ipv4[9] = NET_IPPROTO_ICMP;
+    put32(ipv4 + 12, interfaces[iface].ip);
+    put32(ipv4 + 16, destination);
+    put16(ipv4 + 10, net_htons(net_checksum(ipv4, 20)));
+    return 14u + length;
+}
+
+/* Fill the Ethernet header for an outbound IP frame. Loopback has no link
+ * address, so its zero MAC stays as it was; on a real NIC a resolved ARP
+ * neighbour supplies the destination and the interface supplies the source. */
+static void frame_ethernet(uint8_t *frame, int iface, uint32_t destination) {
+    uint8_t peer[6];
+
+    memset(frame, 0, 14);
+    if (iface > 0 && net_arp_resolved(iface, destination, peer))
+        memcpy(frame, peer, 6);
+    if (iface >= 0 && iface < (int)NET_MAX_IFACES)
+        memcpy(frame + 6, interfaces[iface].mac, 6);
+    put16(frame + 12, net_htons(ETHERTYPE_IP));
+}
+
+void net_arp_request(int iface, uint32_t ip) {
+    /* Ethernet frames must carry at least 46 bytes of payload. A bare ARP
+     * request is only 28 bytes, so pad to the 60-byte wire minimum: some
+     * backends (notably QEMU's slirp) discard shorter frames as runts. */
+    uint8_t frame[60];
+
+    if (iface <= 0 || iface >= (int)NET_MAX_IFACES ||
+        !interfaces[iface].used || !interfaces[iface].transmit)
+        return;
+    memset(frame, 0, sizeof(frame));
+    memset(frame, 0xFF, 6);                        /* broadcast destination */
+    memcpy(frame + 6, interfaces[iface].mac, 6);
+    put16(frame + 12, net_htons(ETHERTYPE_ARP));
+    put16(frame + 14, net_htons(ARP_HARDWARE_ETH));
+    put16(frame + 16, net_htons(ETHERTYPE_IP));
+    frame[18] = 6;
+    frame[19] = 4;
+    put16(frame + 20, net_htons(ARP_REQUEST));
+    memcpy(frame + 22, interfaces[iface].mac, 6);
+    put32(frame + 28, interfaces[iface].ip);
+    put32(frame + 38, ip);
+    (void)interfaces[iface].transmit((uint32_t)iface, frame, sizeof(frame));
+}
+
+int net_arp_resolved(int iface, uint32_t ip, uint8_t *mac) {
+    if (iface <= 0) return 0;
+    for (uint32_t i = 0; i < 4; i++)
+        if (arp_cache[i].used && arp_cache[i].ip == ip) {
+            if (mac) memcpy(mac, arp_cache[i].mac, 6);
+            return 1;
+        }
+    return 0;
+}
+
+static void arp_input(int iface, const uint8_t *arp) {
+    uint32_t ip;
+
+    if (net_htons(get16(arp)) != ARP_HARDWARE_ETH ||
+        net_htons(get16(arp + 2)) != ETHERTYPE_IP ||
+        arp[4] != 6u || arp[5] != 4u ||
+        net_htons(get16(arp + 6)) != ARP_REPLY) return;
+    ip = get32(arp + 10);                          /* sender protocol address */
+    if ((ip & interfaces[iface].mask) !=
+        (interfaces[iface].ip & interfaces[iface].mask)) return;
+    for (uint32_t i = 0; i < 4; i++)
+        if (!arp_cache[i].used || arp_cache[i].ip == ip) {
+            arp_cache[i].used = 1;
+            arp_cache[i].ip = ip;
+            memcpy(arp_cache[i].mac, arp + 8, 6);
+            return;
+        }
 }
 
 uint32_t net_stat_packets(void) { return stat_packets; }
@@ -439,14 +576,14 @@ int net_sendto(int id, const void *data, uint32_t length, uint32_t ip,
     memcpy(payload, data, length);
     total = 20u + 8u + length;
 
-    put16(eth + 12, net_htons(ETHERTYPE_IP));
+    frame_ethernet(frame, (int)iface, ip);
     ipv4[0] = IPV4_VERSION_IHL;
     put16(ipv4 + 2, net_htons((uint16_t)total));
     ipv4[8] = IPV4_TTL;
     ipv4[9] = NET_IPPROTO_UDP;
     put32(ipv4 + 12, s->local_ip);
     put32(ipv4 + 16, ip);
-    put16(ipv4 + 10, net_checksum(ipv4, 20));
+    put16(ipv4 + 10, net_htons(net_checksum(ipv4, 20)));
     put16(udp, net_htons(s->local_port));
     put16(udp + 2, net_htons(port));
     put16(udp + 4, net_htons((uint16_t)(8u + length)));
@@ -573,18 +710,18 @@ static int tcp_emit(int id, uint32_t flags, const uint8_t *data,
     if (length) memcpy(payload, data, length);
     total = 20u + 20u + length;
 
-    put16(eth + 12, net_htons(ETHERTYPE_IP));
+    frame_ethernet(frame, (int)iface, s->remote_ip);
     ipv4[0] = IPV4_VERSION_IHL;
     put16(ipv4 + 2, net_htons((uint16_t)total));
     ipv4[8] = IPV4_TTL;
     ipv4[9] = NET_IPPROTO_TCP;
     put32(ipv4 + 12, s->local_ip);
     put32(ipv4 + 16, s->remote_ip);
-    put16(ipv4 + 10, net_checksum(ipv4, 20));
+    put16(ipv4 + 10, net_htons(net_checksum(ipv4, 20)));
     put16(tcp, net_htons(s->local_port));
     put16(tcp + 2, net_htons(s->remote_port));
-    put32(tcp + 4, s->seq);
-    put32(tcp + 8, s->ack);
+    put32_be(tcp + 4, s->seq);
+    put32_be(tcp + 8, s->ack);
     tcp[12] = 0x50u;               /* five 32-bit words, no options */
     tcp[13] = (uint8_t)flags;
     put16(tcp + 14, net_htons(8192));
@@ -601,8 +738,8 @@ static void tcp_input(int iface, const uint8_t *ipv4, const uint8_t *tcp,
                       uint32_t payload_length) {
     uint16_t sport = net_htons(get16(tcp));
     uint16_t dport = net_htons(get16(tcp + 2));
-    uint32_t seq = get32(tcp + 4);
-    uint32_t ack = get32(tcp + 8);
+    uint32_t seq = get32_be(tcp + 4);
+    uint32_t ack = get32_be(tcp + 8);
     uint32_t flags = tcp[13];
     uint32_t from_ip = get32(ipv4 + 12);
     int id;
@@ -652,7 +789,12 @@ static void icmp_input(int iface, const uint8_t *ipv4, const uint8_t *icmp,
     uint8_t *reply_ip, *reply_icmp;
     uint32_t total;
 
-    if (length < 8u || icmp[0] != ICMP_ECHO_REQUEST) return;
+    if (length < 8u) return;
+    if (icmp[0] == ICMP_ECHO_REPLY) {
+        echo_reply_seen = 1;          /* a ping from a real link came back */
+        return;
+    }
+    if (icmp[0] != ICMP_ECHO_REQUEST) return;
     ping_reply_seen = 1;
     if (tx_depth >= 4u) return;
     memset(frame, 0, sizeof(frame));
@@ -661,16 +803,16 @@ static void icmp_input(int iface, const uint8_t *ipv4, const uint8_t *icmp,
     memcpy(reply_icmp, icmp, length);
     reply_icmp[0] = ICMP_ECHO_REPLY;
     put16(reply_icmp + 2, 0);
-    put16(reply_icmp + 4, net_checksum(reply_icmp, length));
+    put16(reply_icmp + 2, net_htons(net_checksum(reply_icmp, length)));
     total = 20u + length;
-    put16(frame + 12, net_htons(ETHERTYPE_IP));
+    frame_ethernet(frame, iface, get32(ipv4 + 12));
     reply_ip[0] = IPV4_VERSION_IHL;
     put16(reply_ip + 2, net_htons((uint16_t)total));
     reply_ip[8] = IPV4_TTL;
     reply_ip[9] = NET_IPPROTO_ICMP;
     put32(reply_ip + 12, get32(ipv4 + 16));
     put32(reply_ip + 16, get32(ipv4 + 12));
-    put16(reply_ip + 10, net_checksum(reply_ip, 20));
+    put16(reply_ip + 10, net_htons(net_checksum(reply_ip, 20)));
     tx_depth++;
     stat_packets++;
     (void)interfaces[iface].transmit((uint32_t)iface, frame, 14u + total);
@@ -684,6 +826,15 @@ int net_receive(int iface, const uint8_t *frame, uint32_t length) {
     net_init();
     if (iface < 0 || iface >= (int)NET_MAX_IFACES || !interfaces[iface].used)
         return NET_ERR;
+    if (length < 14u) {
+        stat_dropped++;
+        return NET_ERR;
+    }
+    if (net_htons(get16(frame + 12)) == ETHERTYPE_ARP) {
+        if (length >= 42u) arp_input(iface, frame + 14);
+        else stat_dropped++;
+        return NET_OK;
+    }
     if (length < 34u || net_htons(get16(frame + 12)) != ETHERTYPE_IP) {
         stat_dropped++;
         return NET_ERR;
@@ -732,7 +883,7 @@ static int icmp_echo_loopback(void) {
     icmp[0] = ICMP_ECHO_REQUEST;
     icmp[4] = 0x12;
     icmp[5] = 0x34;
-    put16(icmp + 4, net_checksum(icmp, 8));
+    put16(icmp + 2, net_htons(net_checksum(icmp, 8)));
     put16(frame + 12, net_htons(ETHERTYPE_IP));
     ipv4[0] = IPV4_VERSION_IHL;
     put16(ipv4 + 2, net_htons(28));
@@ -740,7 +891,7 @@ static int icmp_echo_loopback(void) {
     ipv4[9] = NET_IPPROTO_ICMP;
     put32(ipv4 + 12, local);
     put32(ipv4 + 16, local);
-    put16(ipv4 + 10, net_checksum(ipv4, 20));
+    put16(ipv4 + 10, net_htons(net_checksum(ipv4, 20)));
     stat_packets++;
     if (interfaces[0].transmit(0, frame, 14u + 28u) != NET_OK) return 0;
     return ping_reply_seen ? 1 : 0;

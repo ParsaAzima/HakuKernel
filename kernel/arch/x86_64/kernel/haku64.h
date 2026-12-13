@@ -739,6 +739,7 @@ void outb64(u16 port, u8 value);
 u8 inb64(u16 port);
 u16 inw64(u16 port);
 void outw64(u16 port, u16 value);
+void outl64(u16 port, u32 value);
 void inw_string64(u16 port, void *destination, u32 count);
 void int3_probe64(void);
 u64 probe_load64(u64 address);

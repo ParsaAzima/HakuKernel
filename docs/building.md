@@ -204,6 +204,27 @@ just from the kernel's cache. The 32-bit `haku.img` is still built with
 `--arch=i386`, and the original shell and capability-module image remain
 available there for comparison.
 
+## Networking
+
+Both headless runs exercise the virtio-net driver against a deterministic
+host endpoint instead of relying on QEMU's slirp. `build.py` starts a UDP
+socket on `127.0.0.1:5560`, attaches `virtio-net-pci` with
+`-netdev socket,udp=127.0.0.1:5560,localaddr=127.0.0.1:5561`, and answers the
+guest's ARP request for `10.0.2.2` and its ICMP echo request from a background
+thread. The exchange proves a real PCI DMA round trip in both directions
+(`NET-VIRTIO-OK` / `HAKU64-VIRTIO-OK`) without depending on the host's slirp
+build. QEMU's
+socket backend sends the guest's frames as an EtherType followed by the
+Layer-2 payload, so the responder parses the bytes after the first two and
+replies in the same form; on the way back into the guest QEMU supplies the
+Ethernet header again.
+
+If the responder cannot bind because another run already owns the ports, the
+build attaches no NIC at all and the required-marker list expects
+`NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP` instead, so a second concurrent run
+does not fail on a link nobody answers. The windowed `run` targets attach no
+NIC, so their logs normally show the skip line.
+
 `python build.py shell` now boots the 64-bit image into `ash`. A static musl
 busybox is seeded on the x64 FAT12 volume as `BUSYBOX`, together with a
 one-line `INIT.CMD` holding PID 1's command line. The kernel reads that file

@@ -30,6 +30,7 @@ that needs new kernel work is 2.
 | Processes         | round-robin scheduler, `fork`/COW, `execve`, `wait4` with `WUNTRACED`/`WCONTINUED`, threads and the pthread subset, `futex`, process groups and sessions, per-task signal dispositions with a handler frame and `sigaltstack`, `SIGSTOP`/`SIGCONT` with a stopped task state, `SIGTTIN` on a background console read and `SIGHUP` from a session leader's exit | same, plus job control and wait queues                                         |
 | Syscalls          | ported subset on the x86-64 numbers, including pipes, a blocking `poll`, signals 1..31 (`rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`/`sigaltstack`), the console `ioctl` surface and loopback socket calls                                                                                                                                                   | the subset a static musl/busybox userland needs, including pipes, signals and `socketcall`-based loopback sockets |
 | Storage           | ATA PIO + FAT12 at `/disk` behind a page cache, RAM initramfs root, procfs, devfs (including module devices), read-only module filesystems (`/rom`), file writes                                                                                                                                                                                               | ATA PIO + FAT12 + VFS with ramfs, devfs, procfs, initramfs                     |
+| Networking        | one shared IPv4 stack: loopback plus ARP/ICMP over a polling virtio-net PCI driver registered as `eth0` at a static `10.0.2.15/24`; UDP and a TCP subset, socket descriptors, and ring-3 wrappers on both ports                                                                                                                                                 | the same stack, virtio driver and hooks; configuration and ping/wget still open |
 | Display and input | shared VBE renderer (`drivers/fbcon.c`) drawing Terminus 8x16 as plain full-screen text with a 128-row scrollback ring, VGA text fallback, PS/2 keyboard with `0xE0` arrow/Home/End/Page keys, canonical line discipline (`tty64.c`) with 32-entry history and in-line editing, kernel-log display latch                                                       | the same renderer and font, plus the terminal line discipline and CSI handling |
 | Modules           | version 2 loader: log, ticks, heap, device and filesystem registration; a module filesystem is mounted at its own prefix and read through the VFS                                                                                                                                                                                                              | version 1 loader with device and filesystem registration                       |
 | Userland          | `user/lib64` C library, `/INIT.ELF` from the FAT12 volume and `busybox ash` as PID 1 on the shell image                                                                                                                                                                                                                                                       | freestanding user C library, `busybox ash`, the FAT12 rootfs image, probes     |
@@ -388,8 +389,8 @@ architectures. Met.
 
 ## 6. Networking
 
-**Goal.** A static userland program can talk to another host: first over  
-loopback, then over QEMU's user-mode network with a virtio-net card.
+**Goal.** A static userland program can talk to another host: first over
+loopback, then through a virtio-net card against a host-side endpoint.
 
 **Work.**
 
@@ -401,20 +402,27 @@ loopback, then over QEMU's user-mode network with a virtio-net card.
   `user/lib64/socket64.c` and `user/lib/socket.c`, and
   `HAKU64-USER-NET-OK`/`USER-NET-OK` prove the ring-3 path end to end on
   loopback.
-- [ ] Loopback interface and the stack beneath it: ARP, IPv4 with checksums,  
-  ICMP echo, UDP, and a TCP subset (handshake, in-order data, ACKs,  
-  retransmission timer, close).
-- [ ] `virtio-net` over PCI: modern virtio 1.0, RX/TX virtqueues, interrupt  
-  handling, and MAC/MTU discovery.
-- [ ] Configuration without DHCP first: a static address from the boot command  
-  line or an `/etc/network` file, with `ifconfig`-style reporting through  
-  `ioctl`.
+- [x] Loopback interface and the stack beneath it: ARP with a four-entry
+  neighbour cache, IPv4 with checksums, ICMP echo, UDP, and a TCP subset
+  (handshake, in-order data, ACKs, close). The loopback self-test runs
+  entirely inside the kernel.
+- [x] `virtio-net` over PCI: modern virtio 1.0 capabilities, split RX/TX
+  virtqueues with physically addressed rings, MAC/MTU discovery, and a
+  polling driver (an interrupt path is still open). The headless build
+  attaches the card and a host-side UDP endpoint answers ARP and ICMP, so
+  `NET-VIRTIO-OK`/`HAKU64-VIRTIO-OK` prove a real DMA round trip.
+- [ ] Configuration without DHCP first: a static address from the boot command
+  line or an `/etc/network` file, with `ifconfig`-style reporting through
+  `ioctl`. (The driver currently hard-codes QEMU's `10.0.2.15/24` and
+  `10.0.2.2` gateway.)
 - [ ] `busybox ping` and a plain HTTP `GET` via `wget` against a host service.
 
 **Acceptance.** `NET-LOOPBACK-OK` and `HAKU64-NET-OK` are met, as are
-`USER-NET-OK`/`HAKU64-USER-NET-OK` for socket calls from ring 3 on loopback.
-Still open: `NET-VIRTIO-OK` and `NET-TCP-OK` — ARP and a virtio-net driver,
-configuration, and `ping`/`wget` against a host service.
+`USER-NET-OK`/`HAKU64-USER-NET-OK` for socket calls from ring 3 on loopback,
+and `NET-VIRTIO-OK`/`HAKU64-VIRTIO-OK` for ARP and ICMP over the PCI NIC.
+Still open: `NET-TCP-OK` (TCP over the real link rather than loopback,
+including retransmission), configuration, and `ping`/`wget` against a host
+service.
 
 ## 7. Hardening
 

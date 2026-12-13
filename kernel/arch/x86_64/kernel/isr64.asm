@@ -40,6 +40,7 @@ global outb64
 global inb64
 global inw64
 global outw64
+global outl64
 global inw_string64
 
 global int3_probe64
@@ -561,6 +562,13 @@ outw64:
     mov dx, cx
     mov ax, r8w
     out dx, ax
+    ret
+
+; void outl64(u16 port, u32 value)   [port in CX, value in DX]
+outl64:
+    mov eax, edx
+    mov dx, cx
+    out dx, eax
     ret
 
 ; void inw_string64(u16 port, void *destination, u32 count)
