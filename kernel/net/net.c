@@ -274,6 +274,248 @@ uint32_t net_iface_mask(int iface) {
     return interfaces[iface].mask;
 }
 
+uint32_t net_iface_gateway(int iface) {
+    if (iface < 0 || iface >= (int)NET_MAX_IFACES) return 0;
+    return interfaces[iface].gateway;
+}
+
+uint32_t net_iface_mtu(int iface) {
+    if (iface < 0 || iface >= (int)NET_MAX_IFACES) return 0;
+    return interfaces[iface].mtu;
+}
+
+void net_iface_mac(int iface, uint8_t mac[6]) {
+    if (iface < 0 || iface >= (int)NET_MAX_IFACES) return;
+    memcpy(mac, interfaces[iface].mac, 6);
+}
+
+/* Names are at most seven characters, so comparing up to the terminator is a
+ * bounded loop rather than a strcmp the freestanding build would have to
+ * provide. */
+int net_iface_by_name(const char *name) {
+    net_init();
+    if (!name) return NET_ERR;
+    for (uint32_t i = 0; i < NET_MAX_IFACES; i++) {
+        uint32_t c = 0;
+        if (!interfaces[i].used) continue;
+        while (c < NET_IFNAME_LEN && name[c] &&
+               name[c] == interfaces[i].name[c]) c++;
+        if (c < NET_IFNAME_LEN && !name[c] && !interfaces[i].name[c])
+            return (int)i;
+    }
+    return NET_ERR;
+}
+
+/* Re-address a registered interface. A mask of zero would make net_iface_by_ip
+ * match every address, so it is rejected; a zero MTU keeps the driver's. */
+int net_iface_configure(int iface, uint32_t ip, uint32_t mask,
+                        uint32_t gateway, uint32_t mtu) {
+    if (iface <= 0 || iface >= (int)NET_MAX_IFACES) return NET_ERR;
+    if (!interfaces[iface].used) return NET_ERR;
+    if (!ip || !mask) return NET_ERR;
+    interfaces[iface].ip = ip;
+    interfaces[iface].mask = mask;
+    interfaces[iface].gateway = gateway;
+    if (mtu) interfaces[iface].mtu = mtu;
+    /* The addresses just changed, so every neighbour learned under the old
+     * subnet is no longer meaningful. */
+    memset(arp_cache, 0, sizeof(arp_cache));
+    return NET_OK;
+}
+
+/* ------------------------------------------------------- boot configuration */
+
+/* The file is a sequence of lines, one interface each:
+ *
+ *     # comment
+ *     eth0 10.0.2.15/24 gw 10.0.2.2 mtu 1500
+ *
+ * A line names an interface and its address; `gw` and `mtu` are optional.
+ * An unknown interface is ignored, which is what a Unix host does when its
+ * configuration mentions an absent NIC. Parsing is byte-wise over the caller's
+ * buffer: no copy, no allocation, and every loop is bounded by the buffer end
+ * or by NET_IFNAME_LEN. */
+static int config_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r';
+}
+
+static int config_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static int config_decimal(const char **cursor, const char *end, uint32_t *value) {
+    uint32_t result = 0;
+    const char *p = *cursor;
+
+    if (p >= end || !config_digit(*p)) return 0;
+    while (p < end && config_digit(*p)) {
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (result > (0xFFFFFFFFu - digit) / 10u) return 0;
+        result = result * 10u + digit;
+        p++;
+    }
+    *cursor = p;
+    *value = result;
+    return 1;
+}
+
+/* Dotted quad to network byte order. Stops on the first byte that is not a
+ * digit or a dot, so a trailing "/prefix" is left for the caller. */
+static int config_ipv4(const char **cursor, const char *end, uint32_t *value) {
+    uint32_t octets[4];
+    uint32_t host;
+    const char *p = *cursor;
+
+    for (uint32_t i = 0; i < 4u; i++) {
+        uint32_t octet;
+        if (!config_decimal(&p, end, &octet) || octet > 255u) return 0;
+        octets[i] = octet;
+        if (i < 3u) {
+            if (p >= end || *p != '.') return 0;
+            p++;
+        }
+    }
+    if (p < end && *p == '.') return 0;
+    host = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
+    *value = net_htonl(host);
+    *cursor = p;
+    return 1;
+}
+
+static int config_prefix_mask(uint32_t prefix, uint32_t *mask) {
+    uint32_t host;
+
+    if (prefix > 32u) return 0;
+    host = prefix ? (0xFFFFFFFFu << (32u - prefix)) : 0u;
+    *mask = net_htonl(host);
+    return 1;
+}
+
+int net_configure_text(const char *text, uint32_t length) {
+    const char *p = text;
+    const char *end = text + length;
+    int applied = 0;
+
+    if (!text) return NET_ERR;
+    while (p < end) {
+        const char *line_end = p;
+        char name[NET_IFNAME_LEN];
+        uint32_t name_length = 0;
+        uint32_t ip = 0, mask = 0, gateway = 0, mtu = 0;
+        int have_ip = 0, have_mask = 0;
+
+        while (line_end < end && *line_end != '\n') line_end++;
+        while (p < line_end && config_space(*p)) p++;
+        if (p >= line_end || *p == '#') {
+            p = line_end + (line_end < end);
+            continue;
+        }
+        while (p < line_end && !config_space(*p) && *p != '#') {
+            if (name_length + 1u < NET_IFNAME_LEN) name[name_length++] = *p;
+            p++;
+        }
+        name[name_length] = 0;
+        for (;;) {
+            const char *word;
+            uint32_t word_length = 0;
+            uint32_t value;
+
+            while (p < line_end && config_space(*p)) p++;
+            if (p >= line_end || *p == '#') break;
+            word = p;
+            while (p < line_end && !config_space(*p) && *p != '#') p++, word_length++;
+            if (word_length == 0) break;
+            if (word_length == 2u && word[0] == 'g' && word[1] == 'w') {
+                while (p < line_end && config_space(*p)) p++;
+                if (!config_ipv4(&p, line_end, &gateway)) gateway = 0;
+            } else if (word_length == 3u && memcmp(word, "mtu", 3) == 0) {
+                while (p < line_end && config_space(*p)) p++;
+                if (!config_decimal(&p, line_end, &value) || value == 0u) mtu = 0;
+                else mtu = value;
+            } else if (!have_ip) {
+                const char *address = word;
+                if (config_ipv4(&address, line_end, &ip)) {
+                    have_ip = 1;
+                    if (address < line_end && *address == '/') {
+                        address++;
+                        if (config_decimal(&address, line_end, &value))
+                            have_mask = config_prefix_mask(value, &mask);
+                    }
+                }
+            }
+        }
+        if (have_ip && !have_mask) (void)config_prefix_mask(24u, &mask);
+        if (have_ip) {
+            int iface = net_iface_by_name(name);
+            if (iface > 0 &&
+                net_iface_configure(iface, ip, mask, gateway, mtu) == NET_OK)
+                applied++;
+        }
+        p = line_end + (line_end < end);
+    }
+    return applied ? applied : NET_ERR;
+}
+
+/* ------------------------------------------------------------ ifreq queries */
+
+/* Linux's struct ifreq is a 16-byte name followed by a 16-byte union; the
+ * union's first member is a sockaddr. Callers pass a 32-byte buffer. */
+#define IFREQ_NAME_BYTES 16u
+#define IFREQ_SIZE       32u
+#define IFREQ_AF_INET    2u
+#define IFREQ_ARPHRD_ETHER 1u
+#define IFREQ_IFF_UP     0x1u
+#define IFREQ_IFF_BROADCAST 0x2u
+#define IFREQ_IFF_RUNNING 0x40u
+
+static void ifreq_name(uint8_t *ifreq, const char *name) {
+    uint32_t c;
+
+    for (c = 0; c + 1u < IFREQ_NAME_BYTES && name[c]; c++) ifreq[c] = (uint8_t)name[c];
+    while (c < IFREQ_NAME_BYTES) ifreq[c++] = 0;
+}
+
+static void ifreq_inet(uint8_t *slot, uint32_t address) {
+    /* sockaddr: family (2, host order, like Linux), port (2, unused here),
+     * address (network order) and padding. */
+    put16(slot + 0, IFREQ_AF_INET);
+    put16(slot + 2, 0);
+    put32(slot + 4, address);
+    memset(slot + 8, 0, 8);
+}
+
+int net_ifreq(int iface, uint32_t what, uint8_t *ifreq) {
+    uint8_t *slot;
+
+    if (!ifreq || iface < 0 || iface >= (int)NET_MAX_IFACES) return NET_ERR;
+    if (!interfaces[iface].used) return NET_ERR;
+    memset(ifreq, 0, IFREQ_SIZE);
+    ifreq_name(ifreq, interfaces[iface].name);
+    slot = ifreq + IFREQ_NAME_BYTES;
+    switch (what) {
+    case NET_IFREQ_FLAGS:
+        put16(slot, (uint16_t)(IFREQ_IFF_UP | IFREQ_IFF_BROADCAST |
+                               IFREQ_IFF_RUNNING));
+        break;
+    case NET_IFREQ_ADDR:
+        ifreq_inet(slot, interfaces[iface].ip);
+        break;
+    case NET_IFREQ_NETMASK:
+        ifreq_inet(slot, interfaces[iface].mask);
+        break;
+    case NET_IFREQ_HWADDR:
+        put16(slot + 0, IFREQ_ARPHRD_ETHER);
+        memcpy(slot + 2, interfaces[iface].mac, 6);
+        break;
+    case NET_IFREQ_MTU:
+        put32(slot, interfaces[iface].mtu);
+        break;
+    default:
+        return NET_ERR;
+    }
+    return NET_OK;
+}
+
 uint32_t net_echo_reply_seen(void) {
     return echo_reply_seen;
 }

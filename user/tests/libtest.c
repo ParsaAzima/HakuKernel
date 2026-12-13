@@ -1265,6 +1265,42 @@ static void test_network(void) {
         close(accepted);
     }
     close(client);
+
+    /* The interface report an ifconfig-style tool asks for. The loopback
+     * interface is always present, and a missing name must fail with ENODEV
+     * rather than return an empty record. */
+    {
+        struct ifreq request;
+        struct sockaddr_in *inet;
+
+        memset(&request, 0, sizeof(request));
+        strcpy(request.ifr_name, "lo");
+        expect(ioctl(server, HAKU_SIOCGIFADDR, (void *)&request) == 0,
+               "SIOCGIFADDR");
+        inet = (struct sockaddr_in *)&request.ifr_addr;
+        expect(inet->sin_family == AF_INET &&
+               inet->sin_addr.s_addr == 0x0100007Fu,
+               "SIOCGIFADDR reports 127.0.0.1");
+        memset(&request, 0, sizeof(request));
+        strcpy(request.ifr_name, "lo");
+        expect(ioctl(server, HAKU_SIOCGIFNETMASK, (void *)&request) == 0 &&
+               ((struct sockaddr_in *)&request.ifr_addr)->sin_addr.s_addr ==
+                   0x000000FFu,
+               "SIOCGIFNETMASK reports 255.0.0.0");
+        memset(&request, 0, sizeof(request));
+        strcpy(request.ifr_name, "lo");
+        expect(ioctl(server, HAKU_SIOCGIFFLAGS, (void *)&request) == 0 &&
+               (request.ifr_flags & IFF_UP) != 0,
+               "SIOCGIFFLAGS reports the link up");
+        memset(&request, 0, sizeof(request));
+        strcpy(request.ifr_name, "lo");
+        expect(ioctl(server, HAKU_SIOCGIFMTU, (void *)&request) == 0 &&
+               request.ifr_mtu == 1482, "SIOCGIFMTU");
+        memset(&request, 0, sizeof(request));
+        strcpy(request.ifr_name, "missing0");
+        expect(ioctl(server, HAKU_SIOCGIFADDR, (void *)&request) == -1 &&
+               errno == ENODEV, "SIOCGIFADDR on a missing interface");
+    }
     close(server);
 
     datagram_server = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);

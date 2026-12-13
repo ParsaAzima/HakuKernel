@@ -93,7 +93,8 @@ Haku/
       vfs/              vfs.c/.h: fs-independent descriptors, mount table
       test/             fs_test.c/.h: kernel-side filesystem self-tests
     net/                net.c/.h: the shared IPv4/ARP/ICMP/UDP/TCP stack,
-                        loopback interface and socket table
+                        loopback interface, socket table, /etc/network
+                        parser and ifreq queries
                         virtio_net.c/.h: virtio 1.0 net driver, split
                         virtqueues, ARP/ICMP link self-test; the per-port
                         MMIO and DMA hooks live in arch/x86/kernel/virtio32.c

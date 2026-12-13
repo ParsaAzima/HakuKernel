@@ -60,10 +60,37 @@ int net_iface_register(const char *name, const uint8_t mac[6], uint32_t ip,
                        int (*transmit)(uint32_t iface, const uint8_t *frame,
                                        uint32_t length));
 int net_iface_by_ip(uint32_t ip);
+int net_iface_by_name(const char *name);
 int net_iface_count(void);
 const char *net_iface_name(int iface);
 uint32_t net_iface_ip(int iface);
 uint32_t net_iface_mask(int iface);
+uint32_t net_iface_gateway(int iface);
+uint32_t net_iface_mtu(int iface);
+void net_iface_mac(int iface, uint8_t mac[6]);
+
+/* Replace the static addressing of an interface a driver has already
+ * registered. Addresses are in network byte order; a zero `mtu` keeps the
+ * current one. Returns NET_OK, or NET_ERR for an unknown interface or a
+ * nonsensical value. Cached neighbours are dropped. */
+int net_iface_configure(int iface, uint32_t ip, uint32_t mask,
+                        uint32_t gateway, uint32_t mtu);
+
+/* ifreq queries for ioctl(SIOCGIF*). `ifreq` is Linux's 32-byte layout: a
+ * NUL-padded 16-byte name followed by a union that starts with sockaddr.
+ * The stack fills the whole buffer, so a caller copies all 32 bytes back. */
+#define NET_IFREQ_FLAGS    1u
+#define NET_IFREQ_ADDR     2u
+#define NET_IFREQ_NETMASK  3u
+#define NET_IFREQ_HWADDR   4u
+#define NET_IFREQ_MTU      5u
+int net_ifreq(int iface, uint32_t what, uint8_t *ifreq);
+
+/* Apply an /etc/network-style description: one interface per line,
+ * `name address/prefix [gw address] [mtu bytes]`. Unknown interfaces are
+ * ignored. Returns the number of interfaces configured, or NET_ERR when the
+ * text holds nothing applicable. */
+int net_configure_text(const char *text, uint32_t length);
 
 /* A device driver hands a complete Ethernet frame to the stack. The loopback
  * interface uses the same entry point from its transmit hook. */

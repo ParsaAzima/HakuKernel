@@ -64,6 +64,23 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, "build")
+
+
+def network_config_path():
+    """Write the /etc/network file the boot path applies to the NIC.
+
+    Both headless checks put this in the initramfs, so the static address the
+    virtio driver starts with is re-applied through the same parser a real
+    /etc/network would use. No DHCP client runs.
+    """
+    os.makedirs(BUILD, exist_ok=True)
+    path = os.path.join(BUILD, "network.conf")
+    with open(path, "w", encoding="ascii", newline="\n") as f:
+        f.write("# Static addressing for eth0: Haku has no DHCP client.\n"
+                "eth0 10.0.2.15/24 gw 10.0.2.2\n")
+    return path
+
+
 os.makedirs(BUILD, exist_ok=True)
 
 # What the shell target runs as PID 1. Alpine's busybox is not built with a
@@ -677,6 +694,7 @@ def build_x64_fs(py, image, exec_elf, module_image, romfs_image, init_elf,
         f.write(pattern)
     with open(banner_path, "wb") as f:
         f.write(banner)
+    network_path = network_config_path()
 
     # cpio "newc" archive. Directories first so the entries below resolve
     # without an intermediate mkdir; the kernel creates parents anyway.
@@ -685,7 +703,7 @@ def build_x64_fs(py, image, exec_elf, module_image, romfs_image, init_elf,
          f"HELLO.TXT={hello_path}", f"PATTERN.BIN={pattern_path}",
          f"INIT.ELF={init_elf}", f"AP64.ELF={ap64_elf}",
          f"X64MOD.HKM={module_image}", f"ROMFS.HKM={romfs_image}",
-         f"etc/banner.txt={banner_path}"])
+         f"etc/banner.txt={banner_path}", f"etc/network={network_path}"])
     if os.path.getsize(archive) > 32 * 4096:
         raise SystemExit("x64 initramfs exceeds the 128 KiB cached-file limit")
 
@@ -1126,6 +1144,7 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 "HAKU64-USER-MODULE-OK",
                 "HAKU64-MODULE-UNLOAD-OK", "HAKU64-LIBC-OK",
                 "HAKU64-NET-OK", "HAKU64-USER-NET-OK",
+                "HAKU64-NET-CONFIG-OK",
                 "HAKU64-VIRTIO-OK", "HAKU64-SELFTEST-OK"]
     ap64_markers = ["HAKU64-AP-CPU: running on 1",
                     "HAKU64-AP-TLS-OK", "HAKU64-AP-SIGNAL-OK",
@@ -1142,7 +1161,8 @@ def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
     if not link_stop:
         # The host-side ARP/ICMP endpoint could not bind, so no NIC was
         # attached and the driver reports absence instead of failing.
-        required = [m for m in required if m != "HAKU64-VIRTIO-OK"]
+        required = [m for m in required
+                    if m not in ("HAKU64-VIRTIO-OK", "HAKU64-NET-CONFIG-OK")]
         required.append("HAKU64-VIRTIO-SKIP: no virtio-net PCI device")
     if mode == "probe":
         # The probe replaces the library self-test as /INIT.ELF; only the boot
@@ -1608,11 +1628,13 @@ def main():
     # programs stay reachable under their old names so the existing tests
     # exercise the RAM filesystem instead of the data disk.
     initramfs_image = os.path.join(BUILD, "initrd.cpio")
+    network_path = network_config_path()
     run([py, cpio_script, initramfs_image,
          f"init={init_override or user_elf}", f"HAKU.ELF={user_elf}",
          f"NEXT.ELF={exec_target_elf}", f"CHILD.ELF={child_elf}",
          f"VFORK.ELF={vfork_elf}", f"FAULT.ELF={fault_elf}",
          f"LIB.ELF={libtest_elf}", f"AP.ELF={ap_test_elf}", *module_archives,
+         f"etc/network={network_path}",
          "--dir=dev", "--dir=proc", "--dir=disk"])
 
     if mode in ("shell", "rootfs"):
@@ -1955,6 +1977,7 @@ def main():
             "TERMINAL-OK",   # terminal/display abstraction selected a backend
             "TERMINAL-CSI-OK", # ESC[6n consumed and answered on stdin
             "NET-LOOPBACK-OK", # ICMP echo, UDP and TCP over the loopback stack
+            "NET-CONFIG-OK",  # /etc/network static addressing applied to eth0
             "NET-VIRTIO-OK",  # ARP and ICMP over a real PCI virtio NIC
             "USER-NET-OK",   # socket syscalls from ring 3 on loopback
             "T+1s",          # hardware timer IRQs arriving
@@ -1969,7 +1992,8 @@ def main():
         if mode == "headless" and not link_stop:
             # No host-side ARP/ICMP endpoint means no NIC was attached; the
             # kernel reports the device as absent and the run skips the link.
-            expected = [m for m in expected if m != "NET-VIRTIO-OK"]
+            expected = [m for m in expected
+                        if m not in ("NET-VIRTIO-OK", "NET-CONFIG-OK")]
             expected.append("NET-VIRTIO-SKIP: no virtio-net PCI device")
         missing = [m for m in expected if m not in content]
         if "EXECVE-FAIL" in content:

@@ -157,6 +157,23 @@ static int32_t read_vfs_file(const char *path, uint8_t *buffer, uint32_t size,
     return 1;
 }
 
+/* Apply the boot namespace's etc/network to the interfaces a NIC driver
+ * registered. The file is small and read once at boot; an absent one is not
+ * a failure, because a driver's built-in defaults are still usable. */
+#define USER_NETWORK_CONFIG_MAX 512u
+
+int usermode_apply_network_config(void) {
+    static char text[USER_NETWORK_CONFIG_MAX];
+    uint32_t size = 0;
+    int32_t result;
+    int applied;
+
+    result = read_vfs_file("etc/network", (uint8_t *)text, sizeof(text), &size);
+    if (result != 1 || size == 0) return 0;
+    applied = net_configure_text(text, size);
+    return applied > 0 ? applied : 0;
+}
+
 /* A boot file exists and is not empty. */
 static int boot_file_present(const char *path) {
     vfs_stat_t stat;
@@ -2105,6 +2122,45 @@ static uint32_t sys_fcntl(uint32_t fd, uint32_t command, uint32_t argument) {
  * terminal, so one variable is the whole story. */
 static uint32_t console_fg_pgrp;
 
+/* ioctl(54) on a socket: the ifreq queries an ifconfig-style program makes.
+ * The caller names the interface and the kernel writes the whole 32-byte
+ * record back, so the reply is one copy in each direction. */
+static int ifreq_request(uint32_t request) {
+    return request == HAKU_SIOCGIFFLAGS || request == HAKU_SIOCGIFADDR ||
+           request == HAKU_SIOCGIFNETMASK || request == HAKU_SIOCGIFMTU ||
+           request == HAKU_SIOCGIFHWADDR;
+}
+
+static uint32_t sys_ioctl_ifreq(uint32_t fd, uint32_t request,
+                                uint32_t user_arg) {
+    uint8_t ifreq[32];
+    uint32_t what;
+    int iface;
+
+    if (vfs_socket_id(scheduler_current_pid(), fd) < 0)
+        return copy_from_user_error(HAKU_ENOTTY);
+    if (!copy_from_user(ifreq, user_arg, sizeof(ifreq)))
+        return copy_from_user_error(HAKU_EFAULT);
+    /* A name that fills all 16 bytes still has to compare as a string. */
+    ifreq[15] = 0;
+    switch (request) {
+    case HAKU_SIOCGIFFLAGS:   what = NET_IFREQ_FLAGS; break;
+    case HAKU_SIOCGIFADDR:    what = NET_IFREQ_ADDR; break;
+    case HAKU_SIOCGIFNETMASK: what = NET_IFREQ_NETMASK; break;
+    case HAKU_SIOCGIFHWADDR:  what = NET_IFREQ_HWADDR; break;
+    case HAKU_SIOCGIFMTU:     what = NET_IFREQ_MTU; break;
+    default:
+        return copy_from_user_error(HAKU_ENOTTY);
+    }
+    iface = net_iface_by_name((const char *)ifreq);
+    if (iface < 0) return copy_from_user_error(HAKU_ENODEV);
+    if (net_ifreq(iface, what, ifreq) != NET_OK)
+        return copy_from_user_error(HAKU_EINVAL);
+    if (!copy_to_user(user_arg, ifreq, sizeof(ifreq)))
+        return copy_from_user_error(HAKU_EFAULT);
+    return 0u;
+}
+
 /* ioctl(54): the console answers the termios and window-size requests a
  * shell needs. The terminal is fixed-mode, so TCSETS* are accepted and
  * ignored rather than failing a program that probes the terminal. */
@@ -2112,6 +2168,8 @@ static uint32_t sys_ioctl(uint32_t fd, uint32_t request, uint32_t user_arg) {
     haku_termios_t termios;
     haku_winsize_t winsize;
     int32_t status;
+    if (ifreq_request(request))
+        return sys_ioctl_ifreq(fd, request, user_arg);
     if (!vfs_is_console(scheduler_current_pid(), fd)) {
         status = vfs_get_status_flags(scheduler_current_pid(), fd);
         if (status < 0) return (uint32_t)status;

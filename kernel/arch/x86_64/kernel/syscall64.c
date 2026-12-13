@@ -767,6 +767,49 @@ static u64 sys64_fcntl(int id, u64 fd, u64 command, u64 argument) {
     }
 }
 
+/* ioctl on a socket: the ifreq queries an ifconfig-style program makes. The
+ * whole 32-byte record is copied in once (for the name) and out once (for the
+ * answer), so a hostile pointer costs a single validated copy. The request
+ * numbers match include/haku/abi64.h. */
+#define SYS64_SIOCGIFFLAGS   0x8913u
+#define SYS64_SIOCGIFADDR    0x8915u
+#define SYS64_SIOCGIFNETMASK 0x891Bu
+#define SYS64_SIOCGIFMTU     0x8921u
+#define SYS64_SIOCGIFHWADDR  0x8927u
+
+static int sys64_ifreq_request(u64 request) {
+    return request == SYS64_SIOCGIFFLAGS || request == SYS64_SIOCGIFADDR ||
+           request == SYS64_SIOCGIFNETMASK || request == SYS64_SIOCGIFMTU ||
+           request == SYS64_SIOCGIFHWADDR;
+}
+
+static u64 sys64_ioctl_ifreq(int id, u64 fd, u64 request, u64 argument) {
+    u8 ifreq[32];
+    u32 what;
+    int iface;
+
+    if (fs64_socket_id(id, (int)fd) < 0) return (u64)0 - SYS64_ENOTTY;
+    if (!copy_from_user64(current_space(), ifreq, argument, sizeof(ifreq)))
+        return (u64)0 - SYS64_EFAULT;
+    ifreq[15] = 0;
+    switch (request) {
+    case SYS64_SIOCGIFFLAGS:   what = NET_IFREQ_FLAGS; break;
+    case SYS64_SIOCGIFADDR:    what = NET_IFREQ_ADDR; break;
+    case SYS64_SIOCGIFNETMASK: what = NET_IFREQ_NETMASK; break;
+    case SYS64_SIOCGIFHWADDR:  what = NET_IFREQ_HWADDR; break;
+    case SYS64_SIOCGIFMTU:     what = NET_IFREQ_MTU; break;
+    default:
+        return (u64)0 - SYS64_ENOTTY;
+    }
+    iface = net_iface_by_name((const char *)ifreq);
+    if (iface < 0) return (u64)0 - SYS64_ENODEV;
+    if (net_ifreq(iface, what, ifreq) != NET_OK)
+        return (u64)0 - SYS64_EINVAL;
+    if (!copy_to_user64(current_space(), argument, ifreq, sizeof(ifreq)))
+        return (u64)0 - SYS64_EFAULT;
+    return 0;
+}
+
 /* ioctl(2): the console answers the termios and window-size requests a
  * program probes for. A 36-byte kernel termios is what the x86-64 ABI
  * passes to the driver; glibc translates it into its own layout. The
@@ -776,6 +819,8 @@ static u64 sys64_ioctl(int id, u64 fd, u64 request, u64 argument) {
     u8 termios[36];
     u16 winsize[4];
 
+    if (sys64_ifreq_request(request))
+        return sys64_ioctl_ifreq(id, fd, request, argument);
     if (!fs64_fd_console(id, (int)fd)) {
         u64 size;
         u32 ino;

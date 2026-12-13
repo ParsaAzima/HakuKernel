@@ -25,6 +25,17 @@
 #include "terminal.h"
 #include "usermode.h"
 
+/* Print a network-order IPv4 address in dotted form. */
+static void log_ipv4(uint32_t address) {
+    klog_dec(address & 0xFFu);
+    klog_write(".");
+    klog_dec((address >> 8) & 0xFFu);
+    klog_write(".");
+    klog_dec((address >> 16) & 0xFFu);
+    klog_write(".");
+    klog_dec((address >> 24) & 0xFFu);
+}
+
 void kernel_main(void) {
     terminal_init();
 
@@ -198,7 +209,27 @@ void kernel_main(void) {
      * link over a present NIC is not. */
     if (virtio_net_init()) {
         uint32_t tx = 0, rx = 0;
+        int configured, eth;
 
+        /* Addressing comes from etc/network when the boot namespace has one,
+         * and from the driver otherwise. It has to be applied before the link
+         * test so the test speaks from the configured address. */
+        configured = usermode_apply_network_config();
+        eth = configured > 0 ? net_iface_by_name("eth0") : -1;
+        if (eth > 0) {
+            if (klog_begin(KLOG_INFO)) {
+                klog_write("NET-CONFIG-OK: etc/network eth0=");
+                log_ipv4(net_iface_ip(eth));
+                klog_write("/");
+                log_ipv4(net_iface_mask(eth));
+                klog_write(" gw=");
+                log_ipv4(net_iface_gateway(eth));
+                klog_write("\n");
+            }
+        } else {
+            klog_log(KLOG_INFO,
+                     "NET-CONFIG-SKIP: no etc/network entry for eth0\n");
+        }
         if (virtio_net_self_test() < 0)
             panic("NET-VIRTIO-FAIL: virtio-net link self-test failed");
         virtio_net_stats(&tx, &rx);

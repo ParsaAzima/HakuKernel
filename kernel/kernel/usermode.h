@@ -26,6 +26,11 @@
 #define USER_MMAP_LIMIT 0x70000000u
 
 int usermode_init(void);
+/* Read the boot namespace's etc/network and apply it to the interfaces a NIC
+ * driver registered. Returns the number configured, 0 when the file is absent
+ * (a machine without one keeps the driver's defaults), or -1 on a read error.
+ * Must run after usermode_init mounted the boot namespace. */
+int usermode_apply_network_config(void);
 /* Boot-time probe: run /AP.ELF as a ring-3 task pinned to CPU 1 and wait for
  * its exit on the bootstrap processor. Returns 1 when it exited cleanly or
  * when only one CPU is online (then it logs AP-SKIP). */

@@ -1760,6 +1760,38 @@ static void shell_boot64(void) {
     for (;;) cpu_halt64();
 }
 
+static void k64_ipv4(u32 address) {
+    k64_dec(address & 0xFFu);
+    k64_puts(".");
+    k64_dec((address >> 8) & 0xFFu);
+    k64_puts(".");
+    k64_dec((address >> 16) & 0xFFu);
+    k64_puts(".");
+    k64_dec((address >> 24) & 0xFFu);
+}
+
+/* Apply the RAM initramfs' /etc/network to the NIC the driver registered.
+ * The file is optional: without one the driver's static address stays. */
+static int apply_network_config64(void) {
+    static char text[512];
+    int error = 0;
+    int fd, slot, applied;
+    s64 got;
+
+    fd = fs64_open_fd(0, "/etc/network", K64_O_RDONLY, &error);
+    if (fd < 0) return 0;
+    slot = fs64_fd_file(0, fd);
+    if (slot < 0) {
+        fs64_fd_close(0, fd);
+        return 0;
+    }
+    got = (s64)fs64_read(slot, 0, text, sizeof(text));
+    fs64_fd_close(0, fd);
+    if (got <= 0) return 0;
+    applied = net_configure_text(text, (u32)got);
+    return applied > 0 ? applied : 0;
+}
+
 void kernel64_main(void) {
     u64 top;
     u64 highest;
@@ -1933,9 +1965,27 @@ void kernel64_main(void) {
     /* A machine without a virtio NIC is valid: the driver reports absence
      * and the marker becomes a skip rather than a failure. */
     if (virtio_net_init()) {
-        int link = virtio_net_self_test();
+        int link;
         u32 tx = 0, rx = 0;
+        int configured, eth;
 
+        /* Addressing comes from /etc/network when the initramfs carries it;
+         * otherwise the driver's static address stands. */
+        configured = apply_network_config64();
+        eth = configured > 0 ? net_iface_by_name("eth0") : -1;
+        if (eth > 0) {
+            k64_puts("HAKU64-NET-CONFIG-OK: /etc/network eth0=");
+            k64_ipv4(net_iface_ip(eth));
+            k64_puts("/");
+            k64_ipv4(net_iface_mask(eth));
+            k64_puts(" gw=");
+            k64_ipv4(net_iface_gateway(eth));
+            k64_puts("\r\n");
+        } else {
+            k64_puts("HAKU64-NET-CONFIG-SKIP: no /etc/network entry for "
+                     "eth0\r\n");
+        }
+        link = virtio_net_self_test();
         virtio_net_stats(&tx, &rx);
         if (link < 0) k64_fail("virtio-net link self-test");
         k64_puts("HAKU64-VIRTIO-OK: PCI virtio-net, ARP and ICMP echo, tx=");

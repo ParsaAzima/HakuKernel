@@ -29,6 +29,28 @@ struct sockaddr {
     char sa_data[14];
 };
 
+/* Linux's interface-query record, the argument of the SIOCGIF* ioctls. The
+ * caller fills in ifr_name and the kernel writes the union back. */
+#define IFNAMSIZ 16
+struct ifreq {
+    char ifr_name[IFNAMSIZ];
+    union {
+        struct sockaddr ifr_addr;
+        struct sockaddr ifr_hwaddr;
+        short ifr_flags;
+        int ifr_mtu;
+    } ifr_ifru;
+};
+#define ifr_addr   ifr_ifru.ifr_addr
+#define ifr_hwaddr ifr_ifru.ifr_hwaddr
+#define ifr_flags  ifr_ifru.ifr_flags
+#define ifr_mtu    ifr_ifru.ifr_mtu
+
+/* Interface flags Haku reports: the link is up and broadcasts work. */
+#define IFF_UP        0x1
+#define IFF_BROADCAST 0x2
+#define IFF_RUNNING   0x40
+
 int socket(int domain, int type, int protocol);
 int bind(int fd, const struct sockaddr *addr, unsigned int length);
 int connect(int fd, const struct sockaddr *addr, unsigned int length);

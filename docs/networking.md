@@ -57,8 +57,50 @@ addresses, obtained through the port's contiguous-page allocator.
 
 The interface is registered as `eth0` with the static address QEMU's user-mode
 network hands out: `10.0.2.15/24`, gateway `10.0.2.2`, MAC read from the
-device configuration when `VIRTIO_NET_F_MAC` is offered. Configuration is
-deliberately static for now; there is no DHCP or `/etc/network` reader.
+device configuration when `VIRTIO_NET_F_MAC` is offered. That address is what
+a machine without a configuration file uses; both headless images also carry
+`etc/network`, and the boot path applies it before the link self-test runs.
+
+## Static configuration and `ifreq`
+
+`net_configure_text()` parses a small `/etc/network` subset, one interface per
+line:
+
+```
+# comment
+eth0 10.0.2.15/24 gw 10.0.2.2 mtu 1500
+```
+
+The line names an interface and its IPv4 address with a prefix length (a
+missing `/prefix` means `/24`); `gw` and `mtu` are optional and, like any
+keyword, may follow in either order. The parser is byte-wise over the caller's
+buffer: no allocation, no extra copy and
+every loop bounded by the buffer end. A line naming an interface that is not
+registered is ignored, which is the Unix behaviour when a configuration
+mentions an absent NIC. Applying a line goes through `net_iface_configure()`,
+which replaces the address, mask, gateway and MTU and drops the ARP cache,
+because neighbours learned on the old subnet no longer apply. i386 reads the
+file with `usermode_apply_network_config()` after the boot namespace is
+mounted; x86-64 reads it from the RAM initramfs in `apply_network_config64()`.
+Success reports `NET-CONFIG-OK` / `HAKU64-NET-CONFIG-OK`, and a missing file
+reports `NET-CONFIG-SKIP` / `HAKU64-NET-CONFIG-SKIP` while the driver's
+defaults stay in use.
+
+`ioctl` on a socket descriptor answers the `ifreq` queries an `ifconfig`-style
+tool makes, with the Linux request numbers and the 32-byte `struct ifreq`
+layout (a 16-byte name followed by a `sockaddr`/`short`/`int` union):
+
+| Request | Answer |
+| --- | --- |
+| `SIOCGIFADDR` (`0x8915`) | `sockaddr_in` with the interface address |
+| `SIOCGIFNETMASK` (`0x891B`) | `sockaddr_in` with the netmask |
+| `SIOCGIFFLAGS` (`0x8913`) | `IFF_UP`, `IFF_BROADCAST`, `IFF_RUNNING` |
+| `SIOCGIFHWADDR` (`0x8927`) | ARPHRD_ETHER and the six-byte MAC |
+| `SIOCGIFMTU` (`0x8921`) | the interface MTU |
+
+A descriptor that is not a socket fails with `ENOTTY`, an unknown interface
+name with `ENODEV`, and a bad user pointer with `EFAULT`. The record is copied
+in once for the name and out once for the answer.
 
 ## Sockets as descriptors
 
@@ -111,18 +153,21 @@ on x86-64. The NIC self-test (`virtio_net_self_test()`) clears the loopback
 echo flag, ARPs for the gateway, then sends an ICMP echo request and waits
 for a reply, proving a real PCI DMA round trip; it produces `NET-VIRTIO-OK`
 on i386 and `HAKU64-VIRTIO-OK` on x86-64, and a machine without a virtio
-device reports `NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP` instead of failing.
+device reports `NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP` instead of failing. The
+boot path applies `etc/network` first and prints `NET-CONFIG-OK` /
+`HAKU64-NET-CONFIG-OK`, so the link test also proves the configured address
+is the one on the wire.
 The headless build attaches `virtio-net-pci` and answers the guest's ARP and
 ICMP frames from a host-side UDP endpoint (see
 [building](building.md#networking)), so the marker does not depend on a
 particular host's slirp behaviour. The user-library tests
 (`user/tests/libtest.c` and `user/tests/init64.c`) exercise the syscall path
 end to end — TCP bind/listen/connect/accept/send/recv and UDP
-bind/sendto/recvfrom — and print `USER-NET-OK` and `HAKU64-USER-NET-OK`.
+bind/sendto/recvfrom, plus the `lo` `ifreq` queries and the `ENODEV` answer for
+a missing name — and print `USER-NET-OK` and `HAKU64-USER-NET-OK`.
 Both markers are required by `python build.py headless` on their respective
 ports.
 
-What is still missing: interface configuration (DHCP or `/etc/network`), an
-`ifconfig`-style `ioctl` surface, a device interrupt path instead of polling,
-ARP cache aging, larger TCP payloads with retransmission, and userland tools
-such as `ping` and `wget` against a host service.
+What is still missing: a DHCP client, a device interrupt path instead of
+polling, ARP cache aging, larger TCP payloads with retransmission, and
+userland tools such as `ping` and `wget` against a host service.

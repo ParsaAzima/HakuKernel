@@ -821,6 +821,16 @@ typedef struct {
 #define HAKU_FIONREAD   0x541Bu
 #define HAKU_TIOCNOTTY  0x5422u
 
+/* ioctl(2) ifreq queries on a socket descriptor: the interface report an
+ * ifconfig-style tool asks for. `argument` is a 32-byte struct ifreq (a
+ * 16-byte name followed by a sockaddr/short/int union); the caller fills in
+ * the name and the kernel writes the whole structure back. */
+#define HAKU_SIOCGIFFLAGS   0x8913u
+#define HAKU_SIOCGIFADDR    0x8915u
+#define HAKU_SIOCGIFNETMASK 0x891Bu
+#define HAKU_SIOCGIFMTU     0x8921u
+#define HAKU_SIOCGIFHWADDR  0x8927u
+
 /* termios flag bits Haku honours (the rest are stored and reported back
  * unchanged). */
 #define HAKU_IGNBRK  0x0001u

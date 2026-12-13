@@ -387,6 +387,13 @@ typedef struct {
 #define HAKU64_FIONREAD   0x541B
 #define HAKU64_TIOCNOTTY  0x5422
 
+/* ifreq queries on a socket descriptor, matching the i386 numbers. */
+#define HAKU64_SIOCGIFFLAGS   0x8913u
+#define HAKU64_SIOCGIFADDR    0x8915u
+#define HAKU64_SIOCGIFNETMASK 0x891Bu
+#define HAKU64_SIOCGIFMTU     0x8921u
+#define HAKU64_SIOCGIFHWADDR  0x8927u
+
 /* termios flag bits the console reports. TOSTOP is deliberately absent: a
  * background write is never stopped, so SIGTTOU cannot arise here. */
 #define HAKU64_ISIG   0x0001

@@ -223,7 +223,11 @@ If the responder cannot bind because another run already owns the ports, the
 build attaches no NIC at all and the required-marker list expects
 `NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP` instead, so a second concurrent run
 does not fail on a link nobody answers. The windowed `run` targets attach no
-NIC, so their logs normally show the skip line.
+NIC, so their logs normally show the skip line. Both initramfs archives also
+carry `etc/network` (`eth0 10.0.2.15/24 gw 10.0.2.2`), which the kernel
+applies before the link test and reports as
+`NET-CONFIG-OK`/`HAKU64-NET-CONFIG-OK`; that marker becomes a `…-SKIP` line
+together with the virtio one when no NIC is attached.
 
 `python build.py shell` now boots the 64-bit image into `ash`. A static musl
 busybox is seeded on the x64 FAT12 volume as `BUSYBOX`, together with a
