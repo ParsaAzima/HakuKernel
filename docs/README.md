@@ -13,7 +13,7 @@ describe how both are built and how they work in detail.
 
 | Document | Covers |
 |---|---|
-| [Building and running](building.md) | Windows prerequisites, every `build.py` target, the data image lifecycle, CI, releases, and manual test runs. |
+| [Building and running](building.md) | Windows prerequisites, the CMake/Ninja targets, the `build.py` boot harness, the data image lifecycle, CI, releases, and manual test runs. |
 | [Architecture](architecture.md) | Boot chain, memory map, the x86-64 port, the IDT, SMP bring-up and per-CPU scheduling, Haku modules, and the physical frame allocator. |
 | [Processes and scheduling](processes.md) | `spawn`/`fork`/`vfork`/`execve`, copy-on-write address spaces, the 100 Hz scheduler, per-CPU scheduling on both ports, job control, and resource accounting. |
 | [System calls and the POSIX subset](syscalls.md) | The i386 syscall ABI and the x86-64 numbers, the syscall table, memory-management calls, the implemented POSIX surface, and the self-tests that cover them. |

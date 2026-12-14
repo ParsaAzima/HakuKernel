@@ -187,7 +187,7 @@ underscore is stripped. Sections with `LNK_INFO`, `LNK_REMOVE`, or
 `MEM_DISCARDABLE` are dropped, and uninitialized sections with no raw data
 become BSS.
 
-`build.py` builds three modules for the 32-bit image, packs
+The CMake build produces three modules for the 32-bit image, packs
 `build/MODULE.HKM`, `build/HELLO.HKM`, and `build/ROMFS.HKM`, and installs
 them in both the initramfs and the FAT12 seed disk, so a user program can read
 them and call `init_module`. `haku_demo.asm` keeps the NASM/ELF32 path alive
@@ -273,10 +273,10 @@ Error mapping: bad container or relocation `-EINVAL`, unknown import
 `-ENOENT`, duplicate name `-EEXIST`, full table `-ENOSPC`, heap exhaustion
 `-ENOMEM`, overlapping load/unload or a capability still in use `-EBUSY`.
 
-## Why `link.exe` + `tools/pe2bin.py`?
+## Why `lld-link` + `tools/pe2bin.py`?
 
-MS `link.exe` cannot emit flat binaries and raw COFF objects carry
-MSVC-specific relocations, so we let the **real linker** do its job:
+`lld-link` (like MS `link.exe`) cannot emit flat binaries and raw COFF objects
+carry MSVC-specific relocations, so we let the **real linker** do its job:
 `entry.obj + arch/x86/kernel/isr + arch/x86/user objects + kernel C objects` → fixed-base PE
 (`/BASE:0x10000 /ENTRY:entry`),
 then the Python script only copies section bytes to their RVA — zero

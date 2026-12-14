@@ -9,40 +9,80 @@ manual test runs.
 
 | Tool | Version here | Notes |
 |---|---|---|
-| LLVM (clang-cl + lld-link) | 19+ | from `C:\Program Files\LLVM\bin`; no Visual Studio install is needed — `build.py` retargets the same `clang-cl` with `--target=i686-pc-windows-msvc` or `--target=x86_64-pc-windows-msvc` and links with `lld-link` |
+| CMake | 3.20+ | configures the Ninja graph; `winget install -e --id Kitware.CMake` |
+| Ninja | 1.11+ | `python -m pip install ninja` (it lands in the Python Scripts directory; add that directory to `PATH`), or `winget install Ninja-build.Ninja` |
+| LLVM (clang-cl + lld-link) | 19+ | from `C:\Program Files\LLVM\bin`; no Visual Studio install is needed - CMake retargets the same `clang-cl` with `--target=i686-pc-windows-msvc` or `--target=x86_64-pc-windows-msvc` and links with `lld-link` |
 | NASM | 3.02 | `winget install -e --id NASM.NASM` |
 | QEMU | 11.x | both `qemu-system-i386.exe` and `qemu-system-x86_64.exe` |
-| Python 3 | 3.14 | drives the whole build (`build.py` + helpers) |
+| Python 3 | 3.14 | runs the disk/archive tools and the QEMU harness |
 
-The switches the build passes (`/c`, `/Fo`, `/ENTRY`, `/ALIGN`,
-`/NODEFAULTLIB`, …) are the MSVC-compatible ones clang-cl accepts; only the
-tool discovery and the `--target` triple are new. `build.py` looks in
-`C:\Program Files\LLVM\bin` first and falls back to `PATH`.
+CMake looks for clang-cl, lld-link and NASM in their standard install
+directories (and on `PATH`); `HAKU_CLANG_CL`, `HAKU_LLD_LINK` and `HAKU_NASM`
+override the search for a custom tree. Every compile passes the
+MSVC-compatible switches (`/c`, `/Zl`, `/GS-`, `/Os`, `/W3`, `/Fo`,
+`--target`, ...), and every link uses `lld-link` with `/NODEFAULTLIB` and no
+manifest, so the images stay freestanding.
 
 ## Build & run
 
+CMake + Ninja build both ports; `build.py` drives them and owns the QEMU
+checks:
+
 ```cmd
-cd D:\Source\Haku
+cmake -S . -B build -G Ninja
+cmake --build build                          :: both ports
+cmake --build build --target haku-x64        :: x86-64 image + userland
+cmake --build build --target haku-i386       :: 32-bit image + userland
+ctest --test-dir build --output-on-failure   :: boot and assert the gates
+```
+
+```cmd
 python build.py                 :: build haku64.img only (x86-64)
 python build.py run             :: build + boot haku64.img in a QEMU window
 python build.py headless        :: build + boot headless, verify markers
 python build.py x64             :: alias for the headless x86-64 check
 python build.py headless --arch=i386    :: 32-bit headless run
 python build.py run --arch=i386 --fresh :: 32-bit window, fresh data image
-python build.py shell           :: 32-bit busybox ash shell (interactive)
+python build.py shell           :: busybox ash shell on haku64.img (interactive)
 python build.py shell --check   :: scripted shell run, assert its markers
 python build.py rootfs          :: 32-bit Linux-style rootfs (busybox + init)
 python build.py rootfs --check  :: scripted rootfs boot, assert its markers
-python build.py probe --init=X  :: boot an external ELF32 as /init (32-bit)
+python build.py probe --init=X  :: boot an external ELF as /INIT.ELF
 python build.py --memory=1024   :: guest RAM in MiB (default 512, 32-bit map cap 1000)
 python build.py --smp=4         :: guest CPUs (x86-64 1..8, 32-bit 1..4; default 2)
+python build.py --no-build      :: run the harness on the existing artifacts
 python build.py inspect ...     :: examine a FAT12 image (list/check/extract)
 ```
 
-x86-64 is the primary target. `shell`, `rootfs` and `probe` force the 32-bit
-image because the 64-bit side has a FAT12 root with a `/dev` but no shell yet;
-passing
-`--arch=x64` with either is an error rather than a silent switch.
+One Ninja graph holds both architectures: every C compile runs clang-cl with
+a per-object `--target`, NASM assembles the entry stubs and boot stages, and
+lld-link produces the kernel PEs, user ELFs and packed modules. A C compile
+writes a Clang depfile, so Ninja rebuilds every object that included a changed
+header. Objects land under `build/obj`, per-port artifacts under `build/x64`
+and `build/i386`, and the bootable `haku64.img` and `haku.img` stay at the
+repository root.
+
+| CMake target | Builds |
+|---|---|
+| `haku64` | `haku64.img`, `INIT.ELF`, `AP64.ELF`, `USER.ELF`, `X64MOD.HKM`, `ROMFS.HKM` |
+| `haku32` | `haku.img`, `lib.elf`, `AP.ELF`, the test ELFs, `MODULE.HKM`, `HELLO.HKM`, `ROMFS.HKM`, `INIT` |
+| `haku-x64` / `haku-i386` | per-arch aliases for the two ports |
+| `abi-check` | compares the C ABI headers with their NASM mirrors |
+| `haku` | both ports (the default target) |
+| ctest `x64`, `x64-smp4`, `i386`, `i386-smp4` | boot the built images headless and assert their markers |
+
+`build/artifacts.json`, written by CMake at configure time, maps each port to
+its output paths, so the harness never re-derives the naming rules.
+`--no-build` skips the CMake step and trusts those artifacts; ctest uses it
+after a build.
+
+The same targets have presets: `cmake --preset default`,
+`cmake --build --preset x64` (or `i386`), and `ctest --preset x64` (or
+`i386`). The `default` preset configures Ninja into `build/`.
+
+x86-64 is the primary target. `shell` and `probe` build it unless `--arch=i386`
+selects the original 32-bit image. `rootfs` is always 32-bit: its `/INIT` and
+busybox tree live in `user/rootfs` and `user/lib`.
 
 The kernel does not assume a memory size: it reads the E820 map, sizes the
 supervisor direct map and the frame pool from it, and reports both in the
@@ -335,34 +375,35 @@ missing parent directories are created, `--dir=NAME` adds an empty one, and
 `--empty` writes only the named entries. Directories are single-cluster (16
 entries including `.` and `..`), which is all a boot volume needs — a full
 directory or a duplicate name is an error rather than a silent truncation.
-The build is one Python script on purpose — `cmd.exe` quoting of spaced
-paths (e.g. `C:\Program Files\...`) is fragile, while `subprocess` argument
-lists just work. The root `CMakeLists.txt` does not build anything; it only
-registers the validation gates with CTest (see below) so CI and a workstation
-run the same names.
+The assemblers and packers stay Python scripts on purpose: `cmd.exe` quoting
+of spaced paths (e.g. `C:\Program Files\...`) is fragile, while `subprocess`
+argument lists just work. CMake calls them as build steps, so their inputs
+and outputs belong to the same Ninja graph as the C compiles.
 
 ### Continuous integration and releases
 
 `.github/workflows/ci.yml` runs on every push to `main`, every pull request,
 and manual dispatch. The `headless` job is a two-entry matrix (x86-64 and
-i386) on `ubuntu-latest`; each entry installs NASM, Clang/LLD, QEMU, and CMake
-from apt, configures the CTest suite, and runs the two gates for that
-architecture: the default two-CPU boot and the four-CPU boot (`--smp=4`).
-CMake is only the runner. `CMakeLists.txt` registers the four gates as
-`x64`, `x64-smp4`, `i386`, and `i386-smp4`, plus the build-only targets
-`haku-x64` and `haku-i386`; `build.py` still performs every build and boot
-step. The same gates run locally with:
+i386) on `ubuntu-latest`; each entry installs NASM, Clang/LLD, QEMU, CMake
+and Ninja from apt, configures the Ninja tree, builds its port with
+`cmake --build build --target haku-x64` (or `haku-i386`), and runs the two
+QEMU gates for that architecture through ctest: the default two-CPU boot and
+the four-CPU boot (`x64`/`x64-smp4`, `i386`/`i386-smp4`). The tests are
+`RUN_SERIAL`, so the QEMU runs share no ports or disk images, and
+`--no-build` in each test keeps ctest from rebuilding behind the job's back.
+
+The same gates run locally with:
 
 ```bash
-cmake -S . -B build/ctest -G Ninja
-ctest --test-dir build/ctest --output-on-failure
-ctest --test-dir build/ctest -R "^i386"    # one architecture only
+cmake -S . -B build -G Ninja
+cmake --build build --target haku-x64
+ctest --test-dir build --output-on-failure
+ctest --test-dir build -R "^i386"    # one architecture only
 ```
 
 Ninja is a single-config generator, so `ctest` finds the tests directly. With
 a multi-config generator such as Visual Studio's, pass `-C <config>` (for
-example `ctest --test-dir build/ctest -C Debug`) or configure with
-`-G Ninja`.
+example `ctest --test-dir build -C Debug`) or configure with `-G Ninja`.
 
 Each matrix entry uploads its image, data disk, serial and framebuffer logs,
 QEMU log, and the CTest log as artifacts even when a boot check fails. A

@@ -35,8 +35,15 @@ that needs new kernel work is 2.
 | Modules           | version 2 loader: log, ticks, heap, device and filesystem registration; a module filesystem is mounted at its own prefix and read through the VFS                                                                                                                                                                                                              | version 1 loader with device and filesystem registration                       |
 | Userland          | `user/lib64` C library, `/INIT.ELF` from the FAT12 volume and `busybox ash` as PID 1 on the shell image                                                                                                                                                                                                                                                       | freestanding user C library, `busybox ash`, the FAT12 rootfs image, probes     |
 
-CI runs the two headless gates at one and four CPUs on every push; the shell  
-and rootfs checks are local gates:
+CMake + Ninja own compilation and linking; `build.py` builds the data disks
+and runs the QEMU gates. CI builds each port and runs the four headless gates
+on every push; the shell and rootfs checks are local gates:
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build --target haku-x64
+ctest --test-dir build -R "^x64"
+```
 
 ```cmd
 python build.py headless                  :: x64: prints "X64 CHECK PASSED"

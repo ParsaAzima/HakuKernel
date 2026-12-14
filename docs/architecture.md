@@ -998,7 +998,7 @@ i386 and 16 KiB on x86-64, so frames stay small and a module never blocks,
 sleeps, or spins waiting for another task. A module that needs a large buffer
 takes it from `haku_module_alloc`, not from the stack.
 
-`build.py` compiles the 32-bit modules with clang-cl's i686 triple:
+CMake compiles the 32-bit modules with clang-cl's i686 triple:
 
 ```
 clang-cl --target=i686-pc-windows-msvc /nologo /c /GS- /Zl /Os /Gy /W3
@@ -1075,8 +1075,8 @@ if a concurrent open pins the fresh resource the module stays `LIVE` and
 `init_module` reports `-EBUSY` rather than freeing an image that is still in
 use.
 
-`build.py` packs three modules for the 32-bit image and installs them in both
-the initramfs and the FAT12 seed disk:
+The CMake graph packs three modules for the 32-bit image and installs them in
+both the initramfs and the FAT12 seed disk:
 
 - `MODULE.HKM` from the NASM object `haku_demo.asm` keeps the ELF32 host path
   alive and proves relocation and logging

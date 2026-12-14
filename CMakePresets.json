@@ -1,0 +1,67 @@
+{
+  "version": 2,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Ninja, both ports",
+      "description": "One build tree: haku64.img and haku.img. Requires cmake, ninja, LLVM (clang-cl + lld-link) and NASM.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "description": "Build every target (both ports plus userland and modules)."
+    },
+    {
+      "name": "x64",
+      "configurePreset": "default",
+      "targets": ["haku64"]
+    },
+    {
+      "name": "i386",
+      "configurePreset": "default",
+      "targets": ["haku32"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "x64",
+      "configurePreset": "default",
+      "filter": {
+        "include": {
+          "name": "x64.*"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "i386",
+      "configurePreset": "default",
+      "filter": {
+        "include": {
+          "name": "i386.*"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

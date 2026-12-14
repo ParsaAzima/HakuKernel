@@ -320,19 +320,20 @@ framebuffer's scrollback ring.
 
 ## Build pipeline
 
-`python build.py` (x64) compiles `user/lib64/*.c` and `*.asm` and
-`user/tests/init64.c` with the same compiler as the kernel, links a fixed-base
-PE32+ with no CRT at `0x8000400000`, and `tools/pe2elf64.py` repacks it into an
-ELF64 image with a header `PT_LOAD`, one `PT_LOAD` per RX/R/RW section, and a
-`PT_TLS` pointing at the TLS template inside the read-only segment. `build.py`
-then seeds the result into the FAT12 image as `INIT.ELF`.
+The CMake x86-64 target (`cmake --build build --target haku64`) compiles
+`user/lib64/*.c` and `*.asm` and `user/tests/init64.c` with the same
+compiler as the kernel and links a fixed-base PE32+ with no CRT at
+`0x8000400000`; `tools/pe2elf64.py` then repacks it into an ELF64 image
+with a header `PT_LOAD`, one `PT_LOAD` per RX/R/RW section, and a
+`PT_TLS` pointing at the TLS template inside the read-only segment.
+`build.py` seeds the result into the FAT12 image as `INIT.ELF`.
 
-The x64 build checks the two ABI headers before it calls the compiler:
-`verify_abi_headers` / `verify_abi64_headers` compare every `HAKU64_*`
-constant in `include/haku/abi64.h` against `include/haku/abi64.inc` and fail
-the build when a number drifts. The comparison is one-way on purpose:
-`abi64.inc` also carries NASM-only values (clone and futex flags, `poll`
-events) that C does not need.
+The build checks the two ABI header pairs before it links anything:
+`tools/check_abi.py` (the `abi-check` CMake step) compares every
+`HAKU64_*` constant in `include/haku/abi64.h` against
+`include/haku/abi64.inc` and fails the build when a number drifts. The
+comparison is one-way on purpose: `abi64.inc` also carries NASM-only
+values (clone and futex flags, `poll` events) that C does not need.
 
 ## The `/INIT.ELF` self-test
 

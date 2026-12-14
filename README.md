@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Compiler-Clang--CL-5C2D91?style=for-the-badge&logo=llvm&logoColor=white" alt="Clang-CL" />
   <img src="https://img.shields.io/badge/Linker-LLD-68217A?style=for-the-badge" alt="LLD" />
-  <img src="https://img.shields.io/badge/Build-Python-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
+  <img src="https://img.shields.io/badge/Build-CMake%20%2B%20Ninja-064F8C?style=for-the-badge&logo=cmake&logoColor=white" alt="CMake + Ninja" />
   <img src="https://img.shields.io/badge/Emulator-QEMU-FF6600?style=for-the-badge&logo=qemu&logoColor=white" alt="QEMU" />
 </p>
 
@@ -121,12 +121,16 @@ volume itself as `/`.
 
 ## Quick start
 
-Requirements: LLVM (`clang-cl` and `lld-link`; no Visual Studio install is
-needed), NASM, QEMU (i386 and x86-64), and Python 3. `build.py` picks the
-i686 or x86-64 triple for the same compiler, and CI uses that same path on
-Ubuntu.
+Requirements: CMake and Ninja, LLVM (`clang-cl` and `lld-link`; no Visual
+Studio install is needed), NASM, QEMU (i386 and x86-64), and Python 3. CMake
+retargets the same compiler for the i686 or x86-64 triple, and CI builds both
+ports on Ubuntu.
 
 ```cmd
+cmake -S . -B build -G Ninja
+cmake --build build                 :: both ports
+ctest --test-dir build              :: boot and assert the headless gates
+
 python build.py                 :: build haku64.img only (x86-64)
 python build.py run             :: build + boot in a QEMU window
 python build.py headless        :: build + boot headless, verify
@@ -194,8 +198,11 @@ user/lib64/          x86-64 user C library and CRT (Microsoft x64 ABI)
 user/tests/          C library self-tests (LIB.ELF, INIT.ELF) and the musl probe
 include/haku/        shared ABI (abi.h/abi.inc, abi64.h/abi64.inc), user headers
 tools/               pe2bin, pe2elf, pe2elf64, mkimg, mkfat12, mkcpio,
-                     mkhakumod, getbusybox, getbusybox64
-build.py             the whole build, test, and QEMU orchestration
+                     mkhakumod, check_abi, mkbootimage, getbusybox,
+                     getbusybox64
+cmake/               toolchain discovery and the per-port targets
+CMakeLists.txt       one Ninja graph for both ports and the ctest gates
+build.py             data disks, QEMU boots and marker assertions
 ```
 
 ## Limitations

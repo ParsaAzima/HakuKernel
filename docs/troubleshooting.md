@@ -4,8 +4,16 @@
 
 The build and boot failures that come up most often, and what causes them.
 
+- **CMake or Ninja not found, or `loading 'build.ninja'`** - install CMake
+  3.20+ and Ninja (`python -m pip install ninja`), then configure with
+  `cmake -S . -B build -G Ninja`. `build.py` does that on its first run;
+  `--no-build` skips it and needs `build/artifacts.json` from a configure.
+- **clang-cl, lld-link, or NASM not found at configure time** - CMake
+  searches the standard LLVM/NASM install directories and `PATH`. Point
+  `HAKU_CLANG_CL`, `HAKU_LLD_LINK`, or `HAKU_NASM` at the binary for a
+  custom tree.
 - **`not a 32-bit image`** — a 64-bit object reached the 32-bit link. Both
-  targets now run the same `clang-cl`, and `build.py` chooses the triple
+  targets run the same `clang-cl`, and CMake passes the triple per object
   (`--target=i686-pc-windows-msvc` or `--target=x86_64-pc-windows-msvc`), so
   don't pass `--target` by hand.
 - **unresolved external (e.g. `_memset`)** — a CRT helper leaked in; add it

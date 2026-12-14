@@ -107,12 +107,13 @@
     <span aria-current="page">Building</span>
   </nav>
   <p class="eyebrow">Building the Haku kernel</p>
-  <h1>One script builds the image, boots QEMU and checks the log.</h1>
+  <h1>One Ninja graph builds both ports; one harness boots and checks them.</h1>
   <p class="deck">
-    <code>build.py</code> owns every step: NASM, <code>clang-cl</code>,
-    <code>lld-link</code>, the FAT12 and cpio packers, and the QEMU runs. CMake
-    is only a test front end — it registers the four headless gates under
-    stable names so CI and a workstation run the same commands.
+    CMake and Ninja drive <code>clang-cl</code>, <code>lld-link</code> and NASM
+    for the kernels, userland, modules and boot images.
+    <code>build.py</code> assembles the FAT12 and cpio data disks, boots QEMU
+    and asserts the serial markers, and <code>ctest</code> runs the same gates
+    under stable names.
   </p>
 </section>
 
@@ -129,19 +130,21 @@
         <tr><th scope="row">LLVM</th><td>19+</td><td><code>clang-cl</code> and <code>lld-link</code>; no Visual Studio install and no MSVC headers are needed. CI builds with the distro package.</td></tr>
         <tr><th scope="row">NASM</th><td>2.16+</td><td>The boot sector, entry paths and ISR stubs. The local build uses 3.02; CI uses the distro package.</td></tr>
         <tr><th scope="row">QEMU</th><td>8+</td><td>Both <code>qemu-system-x86_64</code> and <code>qemu-system-i386</code>.</td></tr>
-        <tr><th scope="row">Python</th><td>3.13+</td><td>Runs <code>build.py</code> and the image helpers in <code>tools/</code>.</td></tr>
-        <tr><th scope="row">CMake</th><td>3.20+</td><td>Optional. Only for <code>ctest</code>; <code>build.py</code> works alone.</td></tr>
+        <tr><th scope="row">Python</th><td>3.13+</td><td>Runs the harness and the image helpers in <code>tools/</code>.</td></tr>
+        <tr><th scope="row">CMake</th><td>3.20+</td><td>Configures the single Ninja graph for both ports.</td></tr>
+        <tr><th scope="row">Ninja</th><td>1.11+</td><td>The build engine; <code>python -m pip install ninja</code> is enough.</td></tr>
       </tbody>
     </table>
   </div>
   <p class="note">
-    <strong>Toolchain discovery.</strong> On Windows the script looks in
-    <code>C:\Program Files\LLVM\bin</code> first and falls back to
-    <code>PATH</code>. The switches it passes (<code>/c</code>,
-    <code>/Fo</code>, <code>/ENTRY</code>, <code>/ALIGN</code>,
-    <code>/NODEFAULTLIB</code>) are the MSVC-compatible ones
-    <code>clang-cl</code> accepts; only the <code>--target</code> triple
-    changes between ports.
+    <strong>Toolchain discovery.</strong> CMake searches the standard LLVM
+    (<code>C:\Program Files\LLVM\bin</code>) and NASM install directories, then
+    <code>PATH</code>; <code>HAKU_CLANG_CL</code>, <code>HAKU_LLD_LINK</code>
+    and <code>HAKU_NASM</code> override the search. Every compile passes the
+    MSVC-compatible switches (<code>/c</code>, <code>/GS-</code>,
+    <code>/Zl</code>, <code>/Fo</code>) and a per-object <code>--target</code>;
+    every link is <code>lld-link</code> with <code>/NODEFAULTLIB</code> and no
+    manifest.
   </p>
 </section>
 
@@ -155,15 +158,18 @@
         <tr><th scope="col">Command</th><th scope="col">Does</th></tr>
       </thead>
       <tbody>
+        <tr><th scope="row"><code>cmake --build build</code></th><td>Builds both ports plus userland and modules: <code>haku64.img</code> and <code>haku.img</code>.</td></tr>
+        <tr><th scope="row"><code>cmake --build build --target haku-x64</code></th><td>One port only; <code>haku-i386</code> is the 32-bit alias.</td></tr>
+        <tr><th scope="row"><code>ctest --test-dir build</code></th><td>Boots the built images headless and asserts the four gates.</td></tr>
         <tr><th scope="row"><code>python build.py</code></th><td>Builds <code>haku64.img</code>, the x86-64 boot image. This is the default target.</td></tr>
         <tr><th scope="row"><code>python build.py run</code></th><td>Builds and boots it in a QEMU window.</td></tr>
         <tr><th scope="row"><code>python build.py headless</code></th><td>Builds, boots headless, captures the serial log and validates every marker. Prints <code>X64 CHECK PASSED</code>.</td></tr>
         <tr><th scope="row"><code>python build.py headless --arch=i386</code></th><td>The same for the 32-bit port. Prints <code>HEADLESS CHECK PASSED</code>.</td></tr>
-        <tr><th scope="row"><code>python build.py shell</code></th><td>Boots the 32-bit image with a static busybox as PID&nbsp;1 and lands in <code>ash</code>, with job control and pipelines.</td></tr>
-        <tr><th scope="row"><code>python build.py shell --check</code></th><td>Scripted shell run; prints <code>SHELL CHECK PASSED</code>.</td></tr>
+        <tr><th scope="row"><code>python build.py shell</code></th><td>Boots <code>haku64.img</code> with a static busybox as PID&nbsp;1 and lands in <code>ash</code>, with job control and pipelines.</td></tr>
+        <tr><th scope="row"><code>python build.py shell --check</code></th><td>Scripted shell run; prints <code>X64 SHELL CHECK PASSED</code>.</td></tr>
         <tr><th scope="row"><code>python build.py rootfs</code></th><td>Boots a minimal Linux-style rootfs on the 32-bit image: the FAT12 volume is <code>/</code>, <code>/INIT</code> is PID&nbsp;1, and <code>/etc/rc</code> or a login <code>sh</code> starts from <code>/bin/busybox</code>.</td></tr>
         <tr><th scope="row"><code>python build.py rootfs --check</code></th><td>Scripted rootfs boot; prints <code>ROOTFS CHECK PASSED</code>.</td></tr>
-        <tr><th scope="row"><code>python build.py probe --init=FILE</code></th><td>Boots an external static ELF32 as <code>/init</code> on the 32-bit image. Manual use only; it is not a CI gate.</td></tr>
+        <tr><th scope="row"><code>python build.py probe --init=FILE</code></th><td>Boots an external static ELF as <code>/INIT.ELF</code> (ELF32 with <code>--arch=i386</code>). Manual use only; it is not a CI gate.</td></tr>
         <tr><th scope="row"><code>python build.py inspect ...</code></th><td>Lists, checks or extracts a FAT12 image without modifying it.</td></tr>
         <tr><th scope="row"><code>--smp=N</code></th><td>Guest CPUs. 1–8 on x86-64, 1–4 on i386; the default is 2.</td></tr>
         <tr><th scope="row"><code>--memory=N</code></th><td>Guest RAM in MiB. The default is 512; the 32-bit direct map stops at about 1000&nbsp;MiB.</td></tr>
@@ -185,8 +191,9 @@
     regression in paging, the disk, the scheduler or ring-3 has to show up as a
     failed run rather than a log nobody reads.
   </p>
-<pre><code>cmake -S . -B build/ctest -G Ninja
-ctest --test-dir build/ctest --output-on-failure</code></pre>
+<pre><code>cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure</code></pre>
 
   <div class="table-scroll">
     <table class="grid">
@@ -210,10 +217,11 @@ ctest --test-dir build/ctest --output-on-failure</code></pre>
     <code>SMP-AP-OK</code> assertion instead of passing quietly.
   </p>
   <p>
-    The tests are <code>RUN_SERIAL</code> because each one builds an image,
-    binds a QEMU monitor port and writes its own serial log. CMake's timeout is
-    a backstop for a wedged emulator; the waits inside <code>build.py</code>
-    are shorter and name the marker that never arrived.
+    The tests are <code>RUN_SERIAL</code> because each one boots QEMU, binds a
+    monitor port and writes its own serial log. The build happens once, before
+    <code>ctest</code>, so each test runs its gate against the existing image.
+    CMake's timeout is a backstop for a wedged emulator; the waits inside
+    <code>build.py</code> are shorter and name the marker that never arrived.
   </p>
 </section>
 
@@ -260,11 +268,12 @@ ctest --test-dir build/ctest --output-on-failure</code></pre>
   <p>
     GitHub Actions runs the gates on <code>ubuntu-latest</code>: one matrix leg
     for x86-64 and one for i386, each installing NASM, LLVM, QEMU, CMake and
-    Ninja from apt, configuring the CTest suite with the Ninja generator, and
-    running <code>ctest -R "^x64"</code> or <code>-R "^i386"</code> so both the
-    default and the four-CPU test run. The serial logs, screen captures,
-    register dumps and both boot images are uploaded as artifacts for fourteen
-    days.
+    Ninja from apt, configuring the Ninja tree, building its port with
+    <code>cmake --build build --target haku-x64</code> (or
+    <code>haku-i386</code>), then running <code>ctest -R "^x64"</code> or
+    <code>-R "^i386"</code> so both the default and the four-CPU test run. The
+    serial logs, screen captures, register dumps and both boot images are
+    uploaded as artifacts for fourteen days.
   </p>
   <p>
     A tag builds the release: both ports boot headless, the data images are

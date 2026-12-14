@@ -26,11 +26,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install NASM, LLVM, and QEMU
+      - name: Install NASM, LLVM, QEMU, CMake, and Ninja
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm clang lld qemu-system-x86
+            nasm clang lld qemu-system-x86 cmake ninja-build
 
       - name: Build and run the x86-64 headless test
         run: python build.py headless

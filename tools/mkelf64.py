@@ -3,7 +3,7 @@
 
 Usage:
     mkelf64.py code.bin out.elf [--base 0x8000400000] [--data-size 0x1000]
-                                [--data-offset 0x1000]
+                                [--data-offset 0x1000] [--data-after-code]
 
 The output is an ET_EXEC / EM_X86_64 executable with two PT_LOAD segments:
 
@@ -19,6 +19,9 @@ The code segment is placed at a file offset of 0x1000 and the BSS segment at
 offset (one page by default, two when the caller asks for 0x2000). The
 default keeps this tool small; a test program that grows past a page raises
 `data_offset` and computes its BSS addresses from the same value.
+`--data-after-code` derives the offset instead of taking one: it places BSS
+on the page after the code, which is what the disk program that carries a
+192 KiB filler uses.
 
 Exit codes: 0 = ok, 1 = usage error, 2 = input not usable.
 """
@@ -71,6 +74,7 @@ def parse_args(argv):
     base = DEFAULT_BASE
     data_size = PAGE
     data_offset = PAGE
+    after_code = False
     for arg in argv[3:]:
         if arg.startswith("--base="):
             base = parse_int(arg.split("=", 1)[1], "--base")
@@ -78,9 +82,11 @@ def parse_args(argv):
             data_size = parse_int(arg.split("=", 1)[1], "--data-size")
         elif arg.startswith("--data-offset="):
             data_offset = parse_int(arg.split("=", 1)[1], "--data-offset")
+        elif arg == "--data-after-code":
+            after_code = True
         else:
             die(f"unknown argument: {arg}", 1)
-    return code_path, out_path, base, data_size, data_offset
+    return code_path, out_path, base, data_size, data_offset, after_code
 
 
 def align_up(value, alignment):
@@ -88,12 +94,15 @@ def align_up(value, alignment):
 
 
 def main():
-    code_path, out_path, base, data_size, data_offset = parse_args(sys.argv)
+    code_path, out_path, base, data_size, data_offset, after_code = \
+        parse_args(sys.argv)
     with open(code_path, "rb") as f:
         code = f.read()
 
     if not code:
         die("empty code image")
+    if after_code:
+        data_offset = align_up(len(code), PAGE)
     if base == 0 or base % PAGE:
         die(f"load base {base:#x} must be page aligned and non-zero")
     if data_size == 0 or data_size % PAGE:

@@ -1,60 +1,53 @@
 #!/usr/bin/env python3
-"""Haku build — one straightforward script, no shell-quoting games.
+"""Haku build and test harness.
 
 Usage:
-    python build.py                 build haku64.img only (x86-64, no boot)
+    python build.py                 build haku64.img (x86-64, no boot)
     python build.py run             build + boot haku64.img in a QEMU window
-    python build.py headless        build + boot haku64.img headless, verify
+    python build.py headless        build, boot headless, assert every marker
     python build.py x64             alias for the headless x86-64 check
     python build.py ... --arch=i386 build/run the 32-bit kernel instead
     python build.py --memory=MB     guest RAM (default 512, max 1020)
     python build.py inspect ...     examine a FAT12 image (see --help there)
 
-    python build.py shell           busybox ash on the 32-bit kernel
+    python build.py shell           busybox ash shell on haku64.img
     python build.py rootfs          boot a minimal Linux-style rootfs (32-bit)
     python build.py rootfs --check  boot it headless and assert the markers
     python build.py probe --init=P --expect=M
-                                    run an ELF32 probe as /init (32-bit)
+                                    run an ELF as /INIT.ELF (--arch=i386 for ELF32)
     python build.py run --arch=i386 --fresh
                                     recreate the 32-bit FAT12 data image first
 
-Pipeline (x86-64, the default):
-    kernel/arch/x86_64 C sources --cl--> x64 objects
-    + arch/x86_64/kernel/{entry64,isr64,ap_trampoline64}.asm --nasm-->
-    kernel64.pe --pe2bin--> kernel64.bin
-    kernel/module/{demo/x64demo.c,lib/*} --cl/nasm-->
-        x64 objects --mkhakumod (COFF/AMD64, container v2)--> X64MOD.HKM
-    arch/x86/boot/stage1.asm --nasm--> stage1.bin (512 B)
-    arch/x86/boot/stage2.asm --nasm (kernel entry + size from PE)--> stage2.bin
-    stage1 + stage2 + kernel64.bin --mkimg--> haku64.img
-    QEMU boots haku64.img and attaches build/haku64_fs.img as the
-    primary-master ATA disk, then verifies the volume after QEMU exits.
+Compilation, linking and the bootable images belong to CMake + Ninja. This
+file is the harness: it builds the target the mode needs, assembles the data
+disks, and boots QEMU to assert the serial markers.
 
-The 32-bit pipeline (`--arch=i386`, `shell`, `rootfs`, `probe`) builds
-haku.img from kernel/**/*.c and arch/x86, and attaches build/haku_fs.img plus
-a generated spare disk on the secondary channel. It remains the one with the
-user C library, busybox and the shell. `shell` keeps the RAM root and puts
-busybox on the data disk; `rootfs` mounts that same volume at / instead and
-runs /INIT from it. `python build.py x64` is kept as an alias for the x64
-headless check; it shares nothing with the i386 link line.
+    cmake -S . -B build -G Ninja
+    cmake --build build --target haku64      # haku64.img + x64 userland
+    cmake --build build --target haku32      # haku.img + 32-bit userland
+    ctest --test-dir build --output-on-failure
+
+One Ninja graph holds both ports: clang-cl and lld-link build every object
+and image with --target per object, while NASM assembles the entry stubs,
+test images and boot stages. build/artifacts.json, written by CMake at
+configure time, tells this harness where each per-arch artifact landed.
+--no-build trusts the existing artifacts, which is what ctest uses.
 
 The 32-bit data image (build/haku_fs.img) is user data: an existing image is
-reused as-is so files from previous QEMU sessions survive the build, and
-it is recreated only when missing or with --fresh. headless always starts
-from a fresh image — its fault-injection tests need pristine state — and
-verifies the disk again after QEMU exits (tools/lsfat12.py --check). The x64
-seed disk is rebuilt on every run because the kernel writes NOTE.TXT into it.
+reused as-is so files from previous QEMU sessions survive the build, and it is
+recreated only when missing or with --fresh. headless always starts from a
+fresh image - its fault-injection tests need pristine state - and verifies the
+disk again after QEMU exits (tools/lsfat12.py --check). The x64 seed disk is
+rebuilt on every run because the kernel writes NOTE.TXT into it.
 
 All tools are invoked with argument lists (never through cmd.exe), so paths
-with spaces just work. Both targets are built by Clang in its MSVC-compatible
-driver mode (clang-cl) and linked with lld-link: the kernel needs no Visual
-Studio install, only LLVM, and the switches (/c, /Fo, /ENTRY, /ALIGN,
-/NODEFAULTLIB ...) are the same ones the build always used. On Windows the
-tools are taken from C:\Program Files\LLVM\bin when it exists; the
-architecture comes from --target, so only tool discovery differs.
+with spaces just work. clang-cl and lld-link come from LLVM (no Visual Studio
+install), Ninja from `python -m pip install ninja`, NASM from the system
+install; HAKU_CLANG_CL, HAKU_LLD_LINK and HAKU_NASM override CMake's search.
 """
 
-import glob
+
+import json
 import os
 import re
 import shutil
@@ -64,6 +57,51 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, "build")
+
+NO_BUILD = False
+
+
+def find_ninja():
+    """Locate ninja; `python -m pip install ninja` installs it beside Python."""
+    found = shutil.which("ninja")
+    if found:
+        return found
+    candidate = os.path.join(os.path.dirname(sys.executable), "Scripts",
+                             "ninja.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    sys.exit("Ninja not found: `python -m pip install ninja` "
+             "(or put ninja on PATH)")
+
+
+def cmake_configure():
+    """Configure the CMake/Ninja tree and return the cmake executable."""
+    cmake = find_tool("cmake", [r"C:\Program Files\CMake\bin\cmake.exe",
+                                "/usr/bin/cmake", "/usr/local/bin/cmake"],
+                      "CMake")
+    ninja = find_ninja()
+    run([cmake, "-S", ROOT, "-B", BUILD, "-G", "Ninja",
+         f"-DCMAKE_MAKE_PROGRAM={ninja}"])
+    return cmake
+
+
+def load_artifacts():
+    """Read the per-arch path map CMake writes at configure time."""
+    path = os.path.join(BUILD, "artifacts.json")
+    if not os.path.isfile(path):
+        sys.exit("build/artifacts.json is missing: configure the tree with "
+                 "`cmake -S . -B build -G Ninja` (build.py does this when "
+                 "--no-build is not given)")
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def cmake_build(targets):
+    """Build the CMake targets and return the artifact manifest."""
+    if not NO_BUILD:
+        cmake = cmake_configure()
+        run([cmake, "--build", BUILD, "--target"] + list(targets))
+    return load_artifacts()
 
 
 def network_config_path():
@@ -346,161 +384,6 @@ def find_tool(name, fallbacks, label):
     sys.exit(f"Tool not found: {label}")
 
 
-def verify_abi_headers(include_dir):
-    header = os.path.join(include_dir, "haku", "abi.h")
-    nasm_include = os.path.join(include_dir, "haku", "abi.inc")
-    c_pattern = re.compile(
-        r"^\s*#define\s+(HAKU_\w+)\s+(0x[0-9A-Fa-f]+|\d+)u?\s*(?:/\*.*\*/)?\s*$")
-    nasm_pattern = re.compile(
-        r"^\s*%define\s+(HAKU_\w+)\s+(0x[0-9A-Fa-f]+|\d+)\s*(?:;.*)?\s*$")
-
-    def read_definitions(path, pattern):
-        values = {}
-        with open(path, encoding="ascii") as source:
-            for line in source:
-                match = pattern.match(line)
-                if match:
-                    values[match.group(1)] = int(match.group(2), 0)
-        return values
-
-    c_values = read_definitions(header, c_pattern)
-    nasm_values = read_definitions(nasm_include, nasm_pattern)
-    if not c_values or c_values != nasm_values:
-        sys.exit("C and NASM ABI headers are missing or out of sync")
-
-
-def verify_abi64_headers(include_dir):
-    """The x86-64 C ABI header must not drift from the NASM constants.
-
-    abi64.inc carries extra NASM-only values (clone flags, poll events), so
-    this check requires every HAKU64_* the C header defines to exist in the
-    .inc with the same number, rather than requiring the sets to be equal.
-    """
-    header = os.path.join(include_dir, "haku", "abi64.h")
-    nasm_include = os.path.join(include_dir, "haku", "abi64.inc")
-    number = r"(-?(?:0x[0-9A-Fa-f]+|\d+))"
-    c_pattern = re.compile(
-        r"^\s*#define\s+(HAKU64_\w+)\s+" + number +
-        r"u?\s*(?:/\*.*\*/)?\s*$")
-    nasm_pattern = re.compile(
-        r"^\s*%define\s+(HAKU64_\w+)\s+" + number + r"\s*(?:;.*)?\s*$")
-
-    def read_definitions(path, pattern):
-        values = {}
-        with open(path, encoding="ascii") as source:
-            for line in source:
-                match = pattern.match(line)
-                if match:
-                    values[match.group(1)] = int(match.group(2), 0)
-        return values
-
-    c_values = read_definitions(header, c_pattern)
-    nasm_values = read_definitions(nasm_include, nasm_pattern)
-    if not c_values:
-        sys.exit("the x86-64 C ABI header defines no HAKU64_* constants")
-    missing = sorted(name for name, value in c_values.items()
-                     if nasm_values.get(name) != value)
-    if missing:
-        sys.exit("abi64.h and abi64.inc are out of sync: "
-                 + ", ".join(missing))
-
-
-def _llvm_bin_dirs():
-    """Directories to search for LLVM tools before PATH.
-
-    Windows installs Clang to Program Files\LLVM\bin and does not put it on
-    PATH unless the installer is told to, so check the standard location
-    first. The Linux paths below keep the existing distro layout working.
-    """
-    dirs = [r"C:\Program Files\LLVM\bin", r"C:\Program Files (x86)\LLVM\bin"]
-    dirs += ["/usr/lib/llvm-*/bin", "/usr/bin", "/usr/local/bin"]
-    found = []
-    for d in dirs:
-        if "*" in d:
-            found += glob.glob(d)
-        elif os.path.isdir(d):
-            found.append(d)
-    return found
-
-
-def _latest(paths):
-    """Pick the highest-numbered tool; distros ship clang-cl-19, lld-link-19."""
-    def version(path):
-        nums = re.findall(r"\d+", os.path.basename(path))
-        return int(nums[-1]) if nums else -1
-    return max(paths, key=version)
-
-
-def find_clang_cl():
-    """Locate a cl-driver clang: clang-cl, a versioned one, or clang in cl mode."""
-    for d in _llvm_bin_dirs():
-        direct = os.path.join(d, "clang-cl.exe" if os.name == "nt"
-                              else "clang-cl")
-        if os.path.isfile(direct):
-            return [direct]
-    direct = shutil.which("clang-cl")
-    if direct:
-        return [direct]
-    cands = []
-    for d in _llvm_bin_dirs():
-        cands += glob.glob(os.path.join(d, "clang-cl*"))
-    cands = [c for c in cands if not c.endswith(".lib")]
-    if cands:
-        return [_latest(cands)]
-    clang = shutil.which("clang")
-    if clang:
-        return [clang, "--driver-mode=cl"]
-    sys.exit("clang-cl not found: install LLVM (C:\\Program Files\\LLVM\\bin "
-             "on Windows, e.g. apt install clang lld elsewhere)")
-
-
-def find_lld_link():
-    """Locate lld-link (or a versioned lld-link-19)."""
-    for d in _llvm_bin_dirs():
-        direct = os.path.join(d, "lld-link.exe" if os.name == "nt"
-                              else "lld-link")
-        if os.path.isfile(direct):
-            return [direct]
-    direct = shutil.which("lld-link")
-    if direct:
-        return [direct]
-    cands = []
-    for d in _llvm_bin_dirs():
-        cands += glob.glob(os.path.join(d, "lld-link*"))
-    if not cands:
-        sys.exit("lld-link not found: install LLVM lld (it ships with "
-                 "C:\\Program Files\\LLVM\\bin; e.g. apt install lld)")
-    return [_latest(cands)]
-
-
-def detect_toolchain():
-    """Return (cc, linker, label) for the 32-bit target.
-
-    Clang in cl mode emits i686 COFF with the MSVC ABI and lld-link accepts
-    the same /ENTRY, /ALIGN and /NODEFAULTLIB switches as link.exe, so the
-    NASM win32 objects, the linked PE and pe2bin's output are unchanged; only
-    the tool that produces them differs. `-fno-builtin` is required: Clang
-    turns the counted-store loop in the project's own memset/memcpy into a call
-    to those same functions, and a freestanding kernel has no libc to break
-    the recursion.
-    """
-    cc = find_clang_cl() + ["--target=i686-pc-windows-msvc",
-                            "-fno-builtin"]
-    return cc, find_lld_link(), "clang-cl/lld-link (i686-pc-windows-msvc)"
-
-
-def find_x64_toolchain():
-    """Return (cc, linker, label) for x86-64, or exit with a clear reason.
-
-    The same clang-cl/lld-link pair is retargeted at
-    x86_64-pc-windows-msvc, mirroring the i686 path, so NASM win64 objects,
-    the PE32+ image, and pe2bin line up.
-    """
-    cc = find_clang_cl() + ["--target=x86_64-pc-windows-msvc",
-                            "-fno-builtin"]
-    return cc, find_lld_link(), "clang-cl/lld-link (x86_64-pc-windows-msvc)"
-
-
 def shell_busybox(explicit):
     """Path to a static i386 busybox, fetching one on first use.
 
@@ -725,244 +608,28 @@ def build_x64_fs(py, image, exec_elf, module_image, romfs_image, init_elf,
         f"initramfs {os.path.getsize(archive)} bytes)")
 
 
-def build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path=None,
+def build_x64(py, memory_mb, smp_cpus, mode, busybox64_path=None,
               boot_command=None, boot_check=False, probe_init=None,
               expectations=None):
-    """Build haku64.img, then boot it when `mode` asks for a run.
+    """Build haku64.img through CMake, then boot it when `mode` asks for a run.
 
-    The entry path, memory subsystem, interrupts, per-process address
-    spaces, the scheduler, ring-3 entry, the six-argument syscall ABI, the
-    ELF64 loader, a FAT12 disk (the same ATA driver and filesystem the
-    32-bit kernel uses, behind a small compatibility layer), the module
-    loader and its device/filesystem capabilities (the ROMFS module mounts a
-    read-only filesystem at /rom) are all 64-bit. `mode` is "build" (compile
-    and lay out the images), "run" (boot with a QEMU window), "headless"
-    (boot, capture the serial log and assert the marker list), "shell"
-    (boot into busybox, with `boot_command` as PID 1's command line) or
-    "probe" (run `probe_init` instead of the library self-test as /INIT.ELF
-    and assert `expectations` on top of the x64 boot markers).
+    The entry path, memory subsystem, interrupts, per-process address spaces,
+    the scheduler, ring-3 entry, the six-argument syscall ABI, the ELF64
+    loader, a FAT12 disk, the module loader and its device/filesystem
+    capabilities are all 64-bit. `mode` is "build" (compile and lay out the
+    images), "run" (boot with a QEMU window), "headless" (boot, capture the
+    serial log and assert the marker list), "shell" (boot into busybox, with
+    `boot_command` as PID 1's command line) or "probe" (run `probe_init`
+    instead of the library self-test as /INIT.ELF and assert `expectations`
+    on top of the x64 boot markers).
     """
-    cc, linker, label = find_x64_toolchain()
-    log(f"x64 toolchain: {label}")
-    verify_abi_headers(os.path.join(ROOT, "include"))
-    verify_abi64_headers(os.path.join(ROOT, "include"))
-
-    arch32 = os.path.join(ROOT, "kernel", "arch", "x86")
-    arch64 = os.path.join(ROOT, "kernel", "arch", "x86_64")
-    entry_asm = os.path.join(arch64, "boot", "entry64.asm")
-    isr_asm = os.path.join(arch64, "kernel", "isr64.asm")
-    ap_trampoline64_asm = os.path.join(arch64, "kernel", "ap_trampoline64.asm")
-    user_src = os.path.join(arch64, "user", "ring3_elf64.asm")
-    user_image_asm = os.path.join(arch64, "user", "user64_image.asm")
-    stage1_asm = os.path.join(arch32, "boot", "stage1.asm")
-    stage2_asm = os.path.join(arch32, "boot", "stage2.asm")
-
-    entry_obj = os.path.join(BUILD, "entry64.obj")
-    isr_obj = os.path.join(BUILD, "isr64.obj")
-    ap_trampoline64_obj = os.path.join(BUILD, "ap_trampoline64.obj")
-    user_flat = os.path.join(BUILD, "ring3_elf64.bin")
-    user_elf = os.path.join(BUILD, "ring3_elf64.elf")
-    exec_src = os.path.join(arch64, "user", "exec_elf64.asm")
-    exec_flat = os.path.join(BUILD, "exec_elf64.bin")
-    exec_elf = os.path.join(BUILD, "exec_elf64.elf")
-    user_image_obj = os.path.join(BUILD, "user64_image.obj")
-    kernel_pe = os.path.join(BUILD, "kernel64.pe")
-    kernel_bin = os.path.join(BUILD, "kernel64.bin")
-    stage1_bin = os.path.join(BUILD, "stage1.bin")
-    stage2_bin = os.path.join(BUILD, "stage2_64.bin")
+    art = cmake_build(["haku64"])["x64"]
+    img = art["image"]
     serial = os.path.join(BUILD, "serial64.log")
-    img = os.path.join(ROOT, "haku64.img")
     fs_img = os.path.join(BUILD, "haku64_fs.img")
-    user_base = 0x0000008000400000
-
-    # 1. the 64-bit entry stub and every C file under arch/x86_64. The ATA
-    #    driver and FAT12 filesystem are the 32-bit sources, compiled against
-    #    kernel/arch/x86_64/compat so the 64-bit port reuses tested logic
-    #    instead of growing a second disk stack.
-    include_dirs = [os.path.join(arch64, "kernel"), os.path.join(arch64, "mm"),
-                    os.path.join(arch64, "compat"),
-                    os.path.join(ROOT, "include"),
-                    os.path.join(ROOT, "kernel", "module"),
-                    os.path.join(ROOT, "kernel", "drivers"),
-                    os.path.join(ROOT, "kernel", "fs", "fat12"),
-                    os.path.join(ROOT, "kernel", "net")]
-    sources = sorted(glob.glob(os.path.join(arch64, "**", "*.c"),
-                               recursive=True))
-    sources += [os.path.join(ROOT, "kernel", "drivers", "ata.c"),
-                os.path.join(ROOT, "kernel", "drivers", "acpi.c"),
-                os.path.join(ROOT, "kernel", "drivers", "apic.c"),
-                # The console is the same source on both ports: the display
-                # backend table, the VGA text fallback, the shared VBE
-                # renderer and the Terminus table it draws.
-                os.path.join(ROOT, "kernel", "drivers", "display.c"),
-                os.path.join(ROOT, "kernel", "drivers", "vga_text.c"),
-                os.path.join(ROOT, "kernel", "drivers", "fbcon.c"),
-                os.path.join(ROOT, "kernel", "drivers", "font_terminus.c"),
-                os.path.join(ROOT, "kernel", "fs", "fat12", "fat12.c"),
-                os.path.join(ROOT, "kernel", "net", "net.c"),
-                os.path.join(ROOT, "kernel", "net", "virtio_net.c")]
-    if not sources:
-        sys.exit("no kernel/arch/x86_64/**/*.c files found")
-    run([nasm, "-f", "win64", entry_asm, "-o", entry_obj])
-    run([nasm, "-f", "win64", isr_asm, "-o", isr_obj])
-    run([nasm, "-f", "win64", ap_trampoline64_asm, "-o", ap_trampoline64_obj])
-    objects = []
-    for src in sources:
-        obj = os.path.join(BUILD, "x64_" +
-                           os.path.splitext(os.path.basename(src))[0] + ".obj")
-        run(cc + ["/nologo", "/c", "/GS-", "/Zl", "/Os", "/W3"]
-            + ["/I" + d for d in include_dirs]
-            + ["/Fo" + obj, src])
-        objects.append(obj)
-    log(f"{len(objects)} x64 C objects built")
-
-    # 1b. the module ABI for x86-64. Same libhakumod source as the 32-bit
-    #     build, but the runtime that supplies __chkstk is the 64-bit one and
-    #     the packer writes a version 2 container whose relocations fit the
-    #     amd64 COFF MSVC emits. X64MOD.HKM is seeded on the disk below, not
-    #     linked into the kernel, so loading it proves the on-disk path too.
-    module_dir = os.path.join(ROOT, "kernel", "module")
-    module_lib_dir = os.path.join(module_dir, "lib")
-    module_flags = (["/nologo", "/c", "/GS-", "/Zl", "/Os", "/Gy", "/W3"]
-                    + ["/I" + os.path.join(ROOT, "include"),
-                       "/I" + module_dir, "/I" + os.path.join(arch64, "compat")])
-    x64_modlib = os.path.join(BUILD, "x64_modlib.obj")
-    run(cc + module_flags +
-        ["/Fo" + x64_modlib, os.path.join(module_lib_dir, "module_lib.c")])
-    x64_modruntime = os.path.join(BUILD, "x64_modruntime.obj")
-    run([nasm, "-f", "win64",
-         os.path.join(module_lib_dir, "runtime64.asm"), "-o", x64_modruntime])
-    x64_demo = os.path.join(BUILD, "x64_demo.obj")
-    run(cc + module_flags +
-        ["/Fo" + x64_demo, os.path.join(module_dir, "demo", "x64demo.c")])
-    x64_module_image = os.path.join(BUILD, "X64MOD.HKM")
-    run([py, os.path.join(ROOT, "tools", "mkhakumod.py"),
-         x64_demo, x64_modlib, x64_modruntime, x64_module_image,
-         "--name", "HAKU-X64"])
-    # The 32-bit demo romfs.c is portable C: the same source becomes an
-    # amd64 module that publishes a read-only filesystem, which is what
-    # proves the capability chain (register -> mount -> VFS dispatch) on
-    # this port too.
-    x64_romfs = os.path.join(BUILD, "x64_romfs.obj")
-    run(cc + module_flags +
-        ["/Fo" + x64_romfs, os.path.join(module_dir, "demo", "romfs.c")])
-    x64_romfs_image = os.path.join(BUILD, "ROMFS.HKM")
-    run([py, os.path.join(ROOT, "tools", "mkhakumod.py"),
-         x64_romfs, x64_modlib, x64_modruntime, x64_romfs_image,
-         "--name", "HAKU-ROMFS"])
-    log("libhakumod built for x86-64 (modlib + runtime64), "
-        "X64MOD.HKM and ROMFS.HKM packed")
-
-    # 2. the ring-3 test program: flat binary -> static ELF64 -> embedded
-    #    .rdata object. The program outgrew one code page, so it carries its
-    #    BSS two pages above the base; mkelf64.py and the assembler get the
-    #    same number, and mkelf64.py still refuses a program that overflows.
-    user_bss = 0x2000
-    run([nasm, "-I" + os.path.join(ROOT, "include"), "-f", "bin",
-         f"-DUSER64_BASE={user_base:#x}", f"-DUSER64_BSS_OFFSET={user_bss:#x}",
-         user_src, "-o", user_flat])
-    run([py, os.path.join(ROOT, "tools", "mkelf64.py"),
-         user_flat, user_elf, f"--base={user_base:#x}",
-         f"--data-offset={user_bss:#x}"])
-    # NASM's incbin accepts forward slashes on Windows and Linux alike, while
-    # a backslash in the macro becomes a literal escaped name on a POSIX host.
-    embedded = user_elf.replace("\\", "/")
-    run([nasm, "-f", "win64", f"-DUSER64_IMAGE={embedded}",
-         user_image_asm, "-o", user_image_obj])
-
-    # 2b. the program stored on the disk and run by execve(). Same layout,
-    #     same base: it never coexists with the image above because it runs
-    #     in a space of its own. Its flat image carries 192 KiB of filler so
-    #     the file is larger than one old page-cache slot; the BSS segment
-    #     goes just past the code, computed here so the tool and the linker
-    #     agree on where the code ends.
-    run([nasm, "-I" + os.path.join(ROOT, "include"), "-f", "bin",
-         exec_src, "-o", exec_flat])
-    exec_bss_offset = (os.path.getsize(exec_flat) + 0xFFF) & ~0xFFF
-    run([py, os.path.join(ROOT, "tools", "mkelf64.py"),
-         exec_flat, exec_elf, f"--base={user_base:#x}",
-         f"--data-offset={exec_bss_offset:#x}"])
-
-    # 1c. the x86-64 user C library and /INIT.ELF, the first ring-3 program
-    #     built with it. Same pipeline as the 32-bit userland: compile C and
-    #     the NASM stubs into a fixed-base PE32+, then repack it as ELF64.
-    #     The program is stored on the FAT12 volume rather than linked into
-    #     the kernel, so the boot test exercises the disk and ELF loaders.
-    lib64_dir = os.path.join(ROOT, "user", "lib64")
-    lib64_sources = sorted(glob.glob(os.path.join(lib64_dir, "*.c")))
-    init64_source = os.path.join(ROOT, "user", "tests", "init64.c")
-    ap64_source = os.path.join(ROOT, "user", "tests", "ap_probe.c")
-    init64_pe = os.path.join(BUILD, "init64.exe")
-    init64_elf = os.path.join(BUILD, "INIT.ELF")
-    ap64_pe = os.path.join(BUILD, "ap_probe64.exe")
-    ap64_elf = os.path.join(BUILD, "AP64.ELF")
-    lib64_objects = []
-    for source in sorted(glob.glob(os.path.join(lib64_dir, "*.asm"))):
-        obj = os.path.join(BUILD, "u64asm_" +
-                           os.path.splitext(os.path.basename(source))[0] + ".obj")
-        run([nasm, "-I" + os.path.join(ROOT, "include"), "-f", "win64",
-             source, "-o", obj])
-        lib64_objects.append(obj)
-    for source in lib64_sources:
-        obj = os.path.join(BUILD, "u64lib_" +
-                           os.path.splitext(os.path.basename(source))[0] + ".obj")
-        run(cc + ["/nologo", "/c", "/GS-", "/Zl", "/Os", "/W3",
-                  "/I" + os.path.join(ROOT, "include"), "/Fo" + obj, source])
-        lib64_objects.append(obj)
-
-    user64_link = ["/nologo", "/MACHINE:X64", "/SUBSYSTEM:CONSOLE",
-                   "/ENTRY:_start", f"/BASE:{user_base:#x}", "/FIXED",
-                   "/DYNAMICBASE:NO", "/NXCOMPAT:NO", "/ALIGN:4096",
-                   "/FILEALIGN:512", "/NODEFAULTLIB"]
-    for source, pe_path, elf_path, tag in (
-            (init64_source, init64_pe, init64_elf, "init64"),
-            (ap64_source, ap64_pe, ap64_elf, "ap_probe64")):
-        obj = os.path.join(BUILD, "u64main_" + tag + ".obj")
-        run(cc + ["/nologo", "/c", "/GS-", "/Zl", "/Os", "/W3",
-                  "/I" + os.path.join(ROOT, "include"), "/Fo" + obj, source])
-        run(linker + user64_link + ["/OUT:" + pe_path]
-            + lib64_objects + [obj])
-        run([py, os.path.join(ROOT, "tools", "pe2elf64.py"),
-             pe_path, elf_path])
-    log("x86-64 user libc built, /INIT.ELF and /AP64.ELF packed as ELF64")
-
-    # The kernel links libhakumod's runtime half too: elf64_load() keeps its
-    # frame vector on the stack (384 pages = 3 KiB), so the compiler emits a
-    # __chkstk call the freestanding link has to satisfy.
-    run(linker + ["/nologo", "/MACHINE:X64", "/SUBSYSTEM:NATIVE",
-                  "/ENTRY:entry64", "/BASE:0x10000", "/ALIGN:16", "/FIXED",
-                  "/MAP:" + os.path.join(BUILD, "kernel64.map"),
-                  "/NODEFAULTLIB", "/OUT:" + kernel_pe,
-                  entry_obj, isr_obj, ap_trampoline64_obj,
-                  user_image_obj, x64_modruntime] + objects)
-    pe = subprocess.run([py, os.path.join(ROOT, "tools", "pe2bin.py"),
-                         kernel_pe, kernel_bin],
-                        capture_output=True, text=True)
-    print(pe.stdout, end="")
-    if pe.returncode != 0:
-        print(pe.stderr, end="")
-        sys.exit(1)
-    m = re.search(r"^ENTRY=(0x[0-9A-Fa-f]+)\s*$", pe.stdout, re.M)
-    if not m:
-        sys.exit("pe2bin.py did not report ENTRY=")
-    entry = m.group(1)
-    log(f"x64 kernel entry: {entry}")
-
-    # 3. the same two boot stages, aimed at the 64-bit entry
-    run([nasm, "-f", "bin", stage1_asm, "-o", stage1_bin])
-    kernel_sectors = (os.path.getsize(kernel_bin) + 511) // 512
-    run([nasm, "-f", "bin", f"-DKERNEL_ENTRY={entry}",
-         f"-DKERNEL_SECTORS={kernel_sectors}", stage2_asm, "-o", stage2_bin])
-    run([py, os.path.join(ROOT, "tools", "mkimg.py"),
-         stage1_bin, stage2_bin, kernel_bin, str(kernel_sectors), img,
-         stage1_asm, stage2_asm])
-
-    # 4. a fresh FAT12 volume for the disk filesystem test. The kernel
-    #    creates /TMP and writes NOTE.TXT during the run, so the seed files
-    #    are rebuilt every time rather than reused.
     busybox64 = shell_busybox64(busybox64_path)
-    build_x64_fs(py, fs_img, exec_elf, x64_module_image, x64_romfs_image,
-                 probe_init or init64_elf, busybox64, ap64_elf,
+    build_x64_fs(py, fs_img, art["user_exec"], art["module"], art["romfs"],
+                 probe_init or art["init_elf"], busybox64, art["ap_elf"],
                  shell_command=boot_command if mode == "shell" else None)
 
     # 5. boot it when asked. qemu-system-i386 refuses long mode without a
@@ -1255,12 +922,8 @@ def ppm_count_color(path, rgb, minimum):
 
 
 def main():
-    nasm = find_tool("nasm", [
-        os.path.join(os.environ.get("LOCALAPPDATA", ""), r"bin\NASM\nasm.exe"),
-        r"C:\Program Files\NASM\nasm.exe",
-    ], "NASM  [winget install NASM.NASM]")
+    global NO_BUILD
     py = sys.executable
-    log(f"NASM: {nasm}")
 
     raw_args = sys.argv[1:]
     positionals = [a for a in raw_args if not a.startswith("-")]
@@ -1293,6 +956,9 @@ def main():
     boot_check = False
     for flag in raw_args:
         if flag == "--fresh":
+            continue
+        if flag == "--no-build":
+            NO_BUILD = True
             continue
         if flag == "--check":
             boot_check = True
@@ -1341,7 +1007,8 @@ def main():
         if flag.startswith("-"):
             sys.exit(f"unknown flag: {flag} (use --arch=x64|i386, --fresh, "
                      "--memory=MB, --smp=N, --init=PATH, --expect=MARKER, "
-                     "--busybox=PATH, --busybox64=PATH, --cmd=TEXT, --check)")
+                     "--busybox=PATH, --busybox64=PATH, --cmd=TEXT, --check, "
+                     "--no-build)")
     fresh = "--fresh" in raw_args
     if len(positionals) > 1:
         sys.exit(f"unexpected argument: {positionals[1]}")
@@ -1369,7 +1036,7 @@ def main():
         sys.exit("--check only applies to `shell` and `rootfs`")
 
     if mode == "x64":
-        build_x64(nasm, py, memory_mb, smp_cpus, "headless", busybox64_path)
+        build_x64(py, memory_mb, smp_cpus, "headless", busybox64_path)
         return
 
     # x86-64 is the primary image and now owns the shell. --arch=i386 keeps
@@ -1382,346 +1049,87 @@ def main():
             boot_command = X64_SHELL_CHECK_SCRIPT
         elif boot_command == SHELL_INTERACTIVE_SCRIPT:
             boot_command = X64_SHELL_INTERACTIVE_SCRIPT
-        build_x64(nasm, py, memory_mb, smp_cpus, "shell", busybox64_path,
+        build_x64(py, memory_mb, smp_cpus, "shell", busybox64_path,
                   boot_command=boot_command, boot_check=boot_check)
         return
 
     if mode == "probe" and arch == "x64":
-        build_x64(nasm, py, memory_mb, smp_cpus, "probe", busybox64_path,
+        build_x64(py, memory_mb, smp_cpus, "probe", busybox64_path,
                   probe_init=init_override, expectations=expectations)
         return
 
     if mode in ("probe", "shell", "rootfs"):
         arch = "i386"
     if mode in ("build", "run", "headless") and arch == "x64":
-        build_x64(nasm, py, memory_mb, smp_cpus, mode, busybox64_path)
+        build_x64(py, memory_mb, smp_cpus, mode, busybox64_path)
         return
     if smp_explicit and arch == "i386" and smp_cpus > 4:
         sys.exit("--smp=N takes 1..4 for the 32-bit image: the boot test "
                  "needs one task slot per AP")
 
-    cc, linker, toolchain = detect_toolchain()
-    qemu = find_tool("qemu-system-i386",
-                     [r"C:\Program Files\qemu\qemu-system-i386.exe"], "QEMU")
-    log(f"CC:   {' '.join(cc)}")
-    log(f"LINK: {' '.join(linker)}")
-    log(f"toolchain: {toolchain}")
-
-    # clang-cl inherits MSVC's /arch:SSE2 default and uses SSE2 for
-    # constant-size memory operations; MSVC keeps integer code scalar but
-    # may still emit SSE2 for other patterns. Haku never sets CR4.OSFXSR, so
-    # an SSE instruction faults with #UD at ring 0 and ring 3, and the kernel
-    # does not save XMM state across a task switch either. Build i386 objects
-    # for a CPU without vector registers, on both toolchains.
-    no_sse = (["/arch:IA32"] if toolchain.startswith("MSVC")
-              else ["-mno-sse", "-mno-sse2", "-mno-mmx"])
-
-    kernel_dir = os.path.join(ROOT, "kernel")
-    arch_dir = os.path.join(kernel_dir, "arch", "x86")
-    include_dir = os.path.join(ROOT, "include")
-    verify_abi_headers(include_dir)
-    c_files = sorted(glob.glob(os.path.join(kernel_dir, "**", "*.c"),
-                                recursive=True))
-    # The 64-bit sources live under kernel/arch/x86_64 and are built by
-    # `build.py x64`; a 32-bit object file and an x64 one cannot share a
-    # link line, so keep them out of this glob.
-    c_files = [p for p in c_files
-               if os.path.join("arch", "x86_64") + os.sep not in p]
-    # kernel/module/lib is libhakumod, the runtime a *module* links against,
-    # and kernel/module/demo holds the example modules themselves. Both are
-    # compiled per module further down, never into the kernel image.
-    module_lib_dir = os.path.join(kernel_dir, "module", "lib")
-    module_demo_dir = os.path.join(kernel_dir, "module", "demo")
-    c_files = [p for p in c_files
-               if not p.startswith(module_lib_dir + os.sep)
-               and not p.startswith(module_demo_dir + os.sep)]
-    if not c_files:
-        sys.exit("no kernel/**/*.c files found")
-    entry_asm = os.path.join(arch_dir, "kernel", "entry.asm")
-    isr_asm = os.path.join(arch_dir, "kernel", "isr.asm")
-    ap_trampoline_asm = os.path.join(arch_dir, "kernel", "ap_trampoline.asm")
-    user_asm = os.path.join(arch_dir, "user", "user.asm")
-    exec_target_asm = os.path.join(arch_dir, "user", "exec_target.asm")
-    child_asm = os.path.join(arch_dir, "user", "child.asm")
-    vfork_asm = os.path.join(arch_dir, "user", "vfork_target.asm")
-    fault_asm = os.path.join(arch_dir, "user", "fault.asm")
-    boot_dir = os.path.join(arch_dir, "boot")
-    stage1_asm = os.path.join(boot_dir, "stage1.asm")
-    stage2_asm = os.path.join(boot_dir, "stage2.asm")
-    # Every kernel header directory is an include path so flat
-    # #include "foo.h" directives keep working across subdirectories
-    # (Linux-style ccflags; header names are unique across the tree).
-    kernel_header_dirs = [
-        os.path.join(arch_dir, "kernel"),
-        os.path.join(arch_dir, "mm"),
-        os.path.join(arch_dir, "elf"),
-        os.path.join(kernel_dir, "drivers"),
-        os.path.join(kernel_dir, "fs", "fat12"),
-        os.path.join(kernel_dir, "fs", "vfs"),
-        os.path.join(kernel_dir, "fs", "test"),
-        os.path.join(kernel_dir, "fs", "ramfs"),
-        os.path.join(kernel_dir, "fs", "devfs"),
-        os.path.join(kernel_dir, "fs", "procfs"),
-        os.path.join(kernel_dir, "fs", "initramfs"),
-        os.path.join(kernel_dir, "kernel"),
-        os.path.join(kernel_dir, "module"),
-        os.path.join(kernel_dir, "net"),
-    ]
-    fat12_script = os.path.join(ROOT, "tools", "mkfat12.py")
-    cpio_script = os.path.join(ROOT, "tools", "mkcpio.py")
-    entry_obj = os.path.join(BUILD, "entry.obj")
-    isr_obj = os.path.join(BUILD, "isr.obj")
-    ap_trampoline_obj = os.path.join(BUILD, "ap_trampoline.obj")
-    user_elf = os.path.join(BUILD, "user.elf")
-    exec_target_elf = os.path.join(BUILD, "exec_target.elf")
-    child_elf = os.path.join(BUILD, "child.elf")
-    vfork_elf = os.path.join(BUILD, "vfork_target.elf")
-    fault_elf = os.path.join(BUILD, "fault.elf")
-    user_lib_dir = os.path.join(ROOT, "user", "lib")
-    user_lib_sources = sorted(glob.glob(os.path.join(user_lib_dir, "*.c")))
-    user_test_source = os.path.join(ROOT, "user", "tests", "libtest.c")
-    ap_test_source = os.path.join(ROOT, "user", "tests", "ap_probe.c")
-    user_start_asm = os.path.join(user_lib_dir, "crt0.asm")
-    user_syscall_asm = os.path.join(user_lib_dir, "syscall.asm")
-    libtest_pe = os.path.join(BUILD, "libtest.exe")
-    libtest_elf = os.path.join(BUILD, "lib.elf")
-    ap_test_pe = os.path.join(BUILD, "ap_probe.exe")
-    ap_test_elf = os.path.join(BUILD, "AP.ELF")
-    pe2elf_script = os.path.join(ROOT, "tools", "pe2elf.py")
+    # Compilation, linking and the bootable images belong to CMake; this
+    # half owns the data disks and the QEMU runs.
+    art = cmake_build(["haku32"])["i386"]
+    img = art["image"]
+    user_elf = art["user_elf"]
     filesystem_image = os.path.join(BUILD, "haku_fs.img")
     spare_image = os.path.join(BUILD, "ata_spare.img")
-    kernel_pe = os.path.join(BUILD, "kernel.pe")
-    kernel_bin = os.path.join(BUILD, "kernel.bin")
-    stage1_bin = os.path.join(BUILD, "stage1.bin")
-    stage2_bin = os.path.join(BUILD, "stage2.bin")
-    img = os.path.join(ROOT, "haku.img")
+    cpio_script = os.path.join(ROOT, "tools", "mkcpio.py")
+    fat12_script = os.path.join(ROOT, "tools", "mkfat12.py")
+    qemu = find_tool("qemu-system-i386",
+                     [r"C:\Program Files\qemu\qemu-system-i386.exe"], "QEMU")
 
-    # 1. User ELFs are always rebuilt (build artifacts), but the FAT12 data
-    #    disk is user data: an existing image is reused untouched so files
-    #    from previous QEMU sessions survive, and mkfat12 runs only for an
-    #    initial image or an explicit --fresh. headless always recreates —
-    #    its fault-injection tests require pristine, deterministic state.
-    #    The shell and rootfs images are generated artifacts instead, so
-    #    they are rebuilt below once their userland exists.
-    nasm_include = include_dir + os.sep
-    run([nasm, "-I" + nasm_include, "-f", "bin", user_asm, "-o", user_elf])
-    run([nasm, "-I" + nasm_include, "-f", "bin", exec_target_asm,
-         "-o", exec_target_elf])
-    run([nasm, "-I" + nasm_include, "-f", "bin", child_asm, "-o", child_elf])
-    run([nasm, "-I" + nasm_include, "-f", "bin", vfork_asm, "-o", vfork_elf])
-    run([nasm, "-I" + nasm_include, "-f", "bin", fault_asm, "-o", fault_elf])
-
-    # Modules are packed into the kernel's .hkm container on the host, so
-    # the kernel never learns an object format. hello and romfs are C,
-    # linked by the packer with libhakumod, the freestanding runtime a
-    # module links against; haku_demo stays a NASM ELF32 object and keeps
-    # that host path alive. /Gy gives every function its own COMDAT so the
-    # packer can drop library helpers a module never calls.
-    module_pack_script = os.path.join(ROOT, "tools", "mkhakumod.py")
-    module_c_flags = (["/nologo", "/c", "/GS-", "/Zl", "/Os", "/Gy", "/W3"]
-                      + no_sse + ["/I" + include_dir])
-    lib_object = os.path.join(BUILD, "modlib_module_lib.obj")
-    run(cc + module_c_flags +
-        ["/Fo" + lib_object, os.path.join(module_lib_dir, "module_lib.c")])
-    runtime_object = os.path.join(BUILD, "modlib_runtime.obj")
-    run([nasm, "-f", "win32", os.path.join(module_lib_dir, "runtime.asm"),
-         "-o", runtime_object])
-    module_runtime = [lib_object, runtime_object]
-    log("libhakumod built (module_lib.obj + runtime.obj)")
-
-    module_specs = [
-        ("haku_demo.asm", "MODULE.HKM", "HAKU-DEMO"),
-        ("hello.c", "HELLO.HKM", "HAKU-HELLO"),
-        ("romfs.c", "ROMFS.HKM", "HAKU-ROMFS"),
-    ]
-    module_sources = []
-    module_archives = []
-    for source_name, image_name, module_name in module_specs:
-        module_source = os.path.join(kernel_dir, "module", "demo",
-                                     source_name)
-        stem = os.path.splitext(source_name)[0]
-        objects = []
-        if source_name.endswith(".c"):
-            module_object = os.path.join(BUILD, "mod_" + stem + ".obj")
-            run(cc + module_c_flags + ["/Fo" + module_object, module_source])
-            objects.append(module_object)
-            objects += module_runtime
-        else:
-            module_object = os.path.join(BUILD, stem + ".o")
-            run([nasm, "-f", "elf32", module_source, "-o", module_object])
-            objects.append(module_object)
-        module_image = os.path.join(BUILD, image_name)
-        run([py, module_pack_script] + objects +
-            [module_image, "--name", module_name])
-        module_sources.append(module_source)
-        module_archives.append(f"{image_name}={module_image}")
-
-    # The user C library is linked into a fixed-base PE image, then repacked
-    # as ELF32 so the existing loader can map RX/R/RW sections.
-    user_objects = []
-    for source in (user_start_asm, user_syscall_asm):
-        obj = os.path.join(BUILD, "uasm_" +
-                           os.path.splitext(os.path.basename(source))[0] + ".obj")
-        run([nasm, "-I" + include_dir, "-f", "win32", source, "-o", obj])
-        user_objects.append(obj)
-    for source in user_lib_sources:
-        obj = os.path.join(BUILD, "ulib_" +
-                           os.path.splitext(os.path.basename(source))[0] + ".obj")
-        run(cc + ["/nologo", "/c", "/GS-", "/Zl", "/O2", "/Oi-", "/W3"]
-            + no_sse + ["/I" + include_dir, "/Fo" + obj, source])
-        user_objects.append(obj)
-    user_test_obj = os.path.join(BUILD, "ulib_libtest.obj")
-    run(cc + ["/nologo", "/c", "/GS-", "/Zl", "/Od", "/Oi-", "/W3"]
-        + no_sse + ["/I" + include_dir, "/Fo" + user_test_obj,
-                    user_test_source])
-    library_objects = user_objects
-    run(linker + ["/nologo", "/MACHINE:X86", "/SUBSYSTEM:CONSOLE",
-                  "/ENTRY:start", "/BASE:0x40000000", "/FIXED",
-                  "/DYNAMICBASE:NO", "/NXCOMPAT:NO", "/SAFESEH:NO",
-                  "/ALIGN:4096", "/FILEALIGN:512", "/NODEFAULTLIB",
-                  "/OUT:" + libtest_pe] + library_objects + [user_test_obj])
-    run([py, pe2elf_script, libtest_pe, libtest_elf])
-    # The AP probe is the same library linked into a tiny program the kernel
-    # pins to CPU 1 before PID 1 starts. It exercises getcpu, TLS, signals and
-    # syscalls on an application processor.
-    ap_test_obj = os.path.join(BUILD, "ulib_ap_probe.obj")
-    run(cc + ["/nologo", "/c", "/GS-", "/Zl", "/Od", "/Oi-", "/W3"]
-        + no_sse + ["/I" + include_dir, "/Fo" + ap_test_obj, ap_test_source])
-    run(linker + ["/nologo", "/MACHINE:X86", "/SUBSYSTEM:CONSOLE",
-                  "/ENTRY:start", "/BASE:0x40000000", "/FIXED",
-                  "/DYNAMICBASE:NO", "/NXCOMPAT:NO", "/SAFESEH:NO",
-                  "/ALIGN:4096", "/FILEALIGN:512", "/NODEFAULTLIB",
-                  "/OUT:" + ap_test_pe] + library_objects + [ap_test_obj])
-    run([py, pe2elf_script, ap_test_pe, ap_test_elf])
-    log("AP probe built and packed as ELF32")
-
-    # The shell and rootfs targets boot their own data disks. Both are
-    # generated on every run (unlike haku_fs.img, which is user data) and
-    # both are built here because they need the userland above: the shell
-    # image carries the boot ELF, the rootfs image carries /INIT.
     if mode == "shell":
         filesystem_image = build_shell_image(py, user_elf,
                                              shell_busybox(busybox_path),
                                              boot_command)
     elif mode == "rootfs":
-        rootfs_init_source = os.path.join(ROOT, "user", "rootfs", "init.c")
-        rootfs_init_obj = os.path.join(BUILD, "rootfs_init.obj")
-        rootfs_init_pe = os.path.join(BUILD, "rootfs_init.exe")
-        rootfs_init_elf = os.path.join(BUILD, "INIT")
-        run(cc + ["/nologo", "/c", "/GS-", "/Zl", "/Od", "/Oi-", "/W3"]
-            + no_sse + ["/I" + include_dir, "/Fo" + rootfs_init_obj,
-                        rootfs_init_source])
-        run(linker + ["/nologo", "/MACHINE:X86", "/SUBSYSTEM:CONSOLE",
-                      "/ENTRY:start", "/BASE:0x40000000", "/FIXED",
-                      "/DYNAMICBASE:NO", "/NXCOMPAT:NO", "/SAFESEH:NO",
-                      "/ALIGN:4096", "/FILEALIGN:512", "/NODEFAULTLIB",
-                      "/OUT:" + rootfs_init_pe]
-            + library_objects + [rootfs_init_obj])
-        run([py, pe2elf_script, rootfs_init_pe, rootfs_init_elf])
-        log("rootfs /INIT built and packed as ELF32")
-        filesystem_image = build_rootfs_image(py, rootfs_init_elf,
+        filesystem_image = build_rootfs_image(py, art["rootfs_init"],
                                               shell_busybox(busybox_path),
                                               boot_command)
 
-    # The initramfs holds the userland image the kernel unpacks into its RAM
-    # filesystem at boot: /init is the first program, and the helper
-    # programs stay reachable under their old names so the existing tests
-    # exercise the RAM filesystem instead of the data disk.
+    # The initramfs holds the userland the kernel unpacks into its RAM
+    # filesystem at boot: /init is the first program, and the helper programs
+    # stay reachable under their old names so the existing tests exercise the
+    # RAM filesystem instead of the data disk.
     initramfs_image = os.path.join(BUILD, "initrd.cpio")
     network_path = network_config_path()
     run([py, cpio_script, initramfs_image,
          f"init={init_override or user_elf}", f"HAKU.ELF={user_elf}",
-         f"NEXT.ELF={exec_target_elf}", f"CHILD.ELF={child_elf}",
-         f"VFORK.ELF={vfork_elf}", f"FAULT.ELF={fault_elf}",
-         f"LIB.ELF={libtest_elf}", f"AP.ELF={ap_test_elf}", *module_archives,
+         f"NEXT.ELF={art['exec_target']}", f"CHILD.ELF={art['child']}",
+         f"VFORK.ELF={art['vfork_target']}", f"FAULT.ELF={art['fault']}",
+         f"LIB.ELF={art['lib']}", f"AP.ELF={art['ap_elf']}",
+         f"MODULE.HKM={art['module']}", f"HELLO.HKM={art['hello']}",
+         f"ROMFS.HKM={art['romfs']}",
          f"etc/network={network_path}",
          "--dir=dev", "--dir=proc", "--dir=disk"])
 
-    if mode in ("shell", "rootfs"):
-        # Built above from the generated tree; never treated as user data.
-        pass
-    elif mode in ("headless", "probe") or fresh or \
+    if mode in ("headless", "probe") or fresh or \
             not os.path.isfile(filesystem_image):
         if mode in ("headless", "probe") and os.path.isfile(filesystem_image):
             log(f"{mode}: recreating the data image "
                 "(the run mutates the disk)")
         run([py, fat12_script, user_elf, filesystem_image,
-             f"NEXT.ELF={exec_target_elf}", f"CHILD.ELF={child_elf}",
-             f"FAULT.ELF={fault_elf}", f"LIB.ELF={libtest_elf}",
-             f"AP.ELF={ap_test_elf}", f"VFORK.ELF={vfork_elf}",
+             f"NEXT.ELF={art['exec_target']}", f"CHILD.ELF={art['child']}",
+             f"FAULT.ELF={art['fault']}", f"LIB.ELF={art['lib']}",
+             f"AP.ELF={art['ap_elf']}", f"VFORK.ELF={art['vfork_target']}",
              f"INITRD={initramfs_image}",
-             *module_archives])
+             f"MODULE.HKM={art['module']}", f"HELLO.HKM={art['hello']}",
+             f"ROMFS.HKM={art['romfs']}"])
         log(f"FAT12 program disk ready "
             f"({os.path.getsize(filesystem_image)} bytes)")
-    else:
+    elif mode not in ("shell", "rootfs"):
         log(f"reusing data image {filesystem_image} "
             f"({os.path.getsize(filesystem_image)} bytes, "
             f"user files preserved; --fresh recreates it)")
-        source_mtime = max(os.path.getmtime(user_asm),
-                           os.path.getmtime(exec_target_asm),
-                           os.path.getmtime(child_asm),
-                           os.path.getmtime(vfork_asm),
-                           os.path.getmtime(fault_asm),
-                           max(os.path.getmtime(source)
-                               for source in module_sources),
-                           os.path.getmtime(user_test_source),
-                           max(os.path.getmtime(source)
-                               for source in user_lib_sources))
+        source_mtime = max(os.path.getmtime(entry) for entry in
+                           (user_elf, art["exec_target"], art["child"],
+                            art["vfork_target"], art["fault"], art["lib"],
+                            art["ap_elf"], art["module"], art["hello"],
+                            art["romfs"]))
         if source_mtime > os.path.getmtime(filesystem_image):
-            log(f"WARNING: {os.path.basename(user_asm)} is newer than the data image - "
+            log("WARNING: the CMake artifacts are newer than the data image - "
                 "test ELFs on disk may be stale; rerun with --fresh")
-
-    # 2. kernel C files -> COFF objects
-    c_objs = []
-    for src in c_files:
-        obj = os.path.join(BUILD, os.path.splitext(os.path.basename(src))[0] + ".obj")
-        run(cc + ["/nologo", "/c", "/GS-", "/Os", "/W3"]
-            + no_sse + ["/I" + include_dir]
-            + ["/I" + d for d in kernel_header_dirs]
-            + ["/Fo" + obj, src])
-        c_objs.append(obj)
-    log(f"{len(c_objs)} C objects built")
-
-    # 3. asm stubs -> COFF (entry linked FIRST so the image starts there)
-    run([nasm, "-I" + nasm_include, "-f", "win32", entry_asm, "-o", entry_obj])
-    run([nasm, "-I" + nasm_include, "-f", "win32", isr_asm, "-o", isr_obj])
-    run([nasm, "-I" + nasm_include, "-f", "win32", ap_trampoline_asm,
-         "-o", ap_trampoline_obj])
-    log("entry.obj + isr.obj + ap_trampoline.obj built")
-
-    # 4. link a fixed-base PE (/ENTRY:entry — link prepends _ for x86;
-    #    /ALIGN:16 packs sections; /FIXED drops .reloc — we always load
-    #    at the linked base, so runtime relocation is meaningless)
-    run(linker + ["/NOLOGO", "/SUBSYSTEM:NATIVE", "/ENTRY:entry",
-         "/BASE:0x10000", "/ALIGN:16", "/FIXED", "/NODEFAULTLIB",
-         "/MAP:" + os.path.join(BUILD, "kernel.map"),
-         "/OUT:" + kernel_pe, entry_obj, isr_obj, ap_trampoline_obj] + c_objs)
-    log("kernel.pe linked")
-
-    # 4. PE -> flat binary, learn the entry address
-    pe = subprocess.run([py, os.path.join(ROOT, "tools", "pe2bin.py"),
-                         kernel_pe, kernel_bin],
-                        capture_output=True, text=True)
-    print(pe.stdout, end="")
-    if pe.returncode != 0:
-        print(pe.stderr, end="")
-        sys.exit(1)
-    m = re.search(r"^ENTRY=(0x[0-9A-Fa-f]+)\s*$", pe.stdout, re.M)
-    if not m:
-        sys.exit("pe2bin.py did not report ENTRY=")
-    entry = m.group(1)
-    log(f"kernel entry: {entry}")
-
-    # 5. boot stages (stage2 gets the real entry address)
-    run([nasm, "-f", "bin", stage1_asm, "-o", stage1_bin])
-    kernel_sectors = (os.path.getsize(kernel_bin) + 511) // 512
-    run([nasm, "-f", "bin", f"-DKERNEL_ENTRY={entry}",
-         f"-DKERNEL_SECTORS={kernel_sectors}", stage2_asm, "-o", stage2_bin])
-
-    # 6. floppy image (all size/signature/sector checks live in mkimg.py)
-    run([py, os.path.join(ROOT, "tools", "mkimg.py"),
-         stage1_bin, stage2_bin, kernel_bin, str(kernel_sectors), img,
-         stage1_asm, stage2_asm])
 
     with open(spare_image, "wb") as f:
         f.truncate(1474560)

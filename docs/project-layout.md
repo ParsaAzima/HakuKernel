@@ -23,7 +23,7 @@ Haku/
       user/             user.asm, child.asm, fault.asm, exec_target.asm,
                         vfork_target.asm: ELF32 test programs (syscall,
                         spawn/waitpid, protection faults, execve/vfork)
-    arch/x86_64/          primary target (build.py default); arch/x86 is
+    arch/x86_64/          primary target (the default CMake build); arch/x86 is
                           built with --arch=i386
       boot/             entry64.asm: PAE + EFER.LME + PML4/PDPT/PD, far jump
                         into a 64-bit code segment, then call into C
@@ -153,19 +153,28 @@ Haku/
                        PT_TLS) for the 64-bit user C library and /INIT.ELF
   tools/mkelf64.py     flat x86-64 binary → static ELF64 (RX code + RW BSS) for
                       the 64-bit loader test
+  tools/check_abi.py   compares the C ABI headers with their NASM mirrors
+  tools/mkbootimage.py pe2bin -> stage1 -> stage2 -> mkimg for one port
   tools/mkhakumod.py   relocatable objects (NASM ELF32 or COFF i386/amd64) →
                        packed .hkm module; links C objects, folds COMDAT, drops
                        unreachable sections
+  cmake/Haku.cmake     toolchain discovery + compile/link/python helpers
+  cmake/X64.cmake      x86-64 kernel, userland, modules and boot image
+  cmake/I386.cmake     32-bit kernel, userland, modules and boot image
+  cmake/Tests.cmake    the four ctest boot gates
   .github/workflows/  ci.yml: hosted x86-64 + i386 headless gates via CTest,
                       artifacts; release.yml: tag-driven bootable image release;
                       pages.yml: publishes site/ to GitHub Pages
-  CMakeLists.txt       CTest front end: registers the four headless gates and
-                      the haku-x64/haku-i386 build targets (no C sources)
+  CMakeLists.txt       one Ninja graph: both kernels, userland, modules,
+                       bootable images, the ABI check and the ctest gates
+  CMakePresets.json    configure/build/test presets (default, x64, i386)
   site/               static, SEO-first project site (index/build/docs, one
                       stylesheet, icons, robots.txt and sitemap.xml),
                       hand-written and published as-is
-  build.py             the whole build: cl/link/nasm/qemu orchestration
-  build/               generated files (stage*.bin, *.obj/pe, haku64.img, ...)
+  build.py             build/test harness: drives CMake, assembles data
+                       disks, boots QEMU and asserts the serial markers
+  build/               generated files: obj/, x64/, i386/, artifacts.json,
+                       the data disks, serial logs and screendumps
   haku64.img           primary bootable floppy image (x86-64)
   haku.img             bootable floppy image (i386, --arch=i386)
   build/haku64_fs.img  1.44 MB FAT12 ATA disk for the x64 kernel, with

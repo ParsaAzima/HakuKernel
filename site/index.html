@@ -411,9 +411,10 @@
     <h3>How is Haku built and tested?</h3>
     <p>
       <code>clang-cl</code> compiles the C sources, NASM assembles the boot and
-      entry paths, and <code>lld-link</code> links the image.
-      <code>build.py</code> drives the pipeline and QEMU; CI runs four headless
-      boots — x86-64 and i386, each at two and four CPUs — and asserts a marker
+      entry paths, and <code>lld-link</code> links the image, all in one
+      CMake/Ninja graph. <code>build.py</code> assembles the data disks, drives
+      QEMU and checks the markers; CI builds each port and runs four headless
+      boots — x86-64 and i386, each at two and four CPUs — asserting a marker
       set for every subsystem.
     </p>
     <h3>Can Haku run Linux binaries?</h3>
@@ -432,21 +433,27 @@
   <div class="num">10</div>
   <h2>Build and run Haku in QEMU</h2>
   <p>
-    You need LLVM (nineteen or newer), NASM, QEMU and Python 3 on the
-    <code>PATH</code>; no Visual Studio install is required. The build retargets
-    the same <code>clang-cl</code> for <code>i686-pc-windows-msvc</code> or
-    <code>x86_64-pc-windows-msvc</code> and links with <code>lld-link</code>.
+    You need CMake, Ninja, LLVM (nineteen or newer), NASM, QEMU and Python 3;
+    no Visual Studio install is required. CMake configures one Ninja graph for
+    both ports and retargets the same <code>clang-cl</code> for
+    <code>i686-pc-windows-msvc</code> or
+    <code>x86_64-pc-windows-msvc</code>; every link is <code>lld-link</code>.
   </p>
-<pre><code><span class="c">:: build the x86-64 boot image</span>
+<pre><code><span class="c">:: build and boot the four headless gates</span>
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+
+<span class="c">:: build the x86-64 boot image</span>
 python build.py
 
 <span class="c">:: build, boot headless and verify the marker set</span>
 python build.py headless
 
-<span class="c">:: the 32-bit port: busybox shell, then a Linux-style rootfs</span>
+<span class="c">:: the 32-bit suite and the Linux-style rootfs, then the 64-bit shell</span>
 python build.py headless --arch=i386
-python build.py shell
-python build.py rootfs</code></pre>
+python build.py rootfs
+python build.py shell</code></pre>
 
   <div class="strip">
     <div><strong>x64 CHECK PASSED</strong>boot, storage, processes, syscalls, modules</div>
