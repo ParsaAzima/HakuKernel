@@ -16,6 +16,7 @@
 #define IPV4_TTL          64u
 #define TCP_FLAG_FIN      0x01u
 #define TCP_FLAG_SYN      0x02u
+#define TCP_FLAG_RST      0x04u
 #define TCP_FLAG_ACK      0x10u
 #define TCP_FLAG_PSH      0x08u
 #define ICMP_ECHO_REQUEST 8u
@@ -25,6 +26,14 @@
 #define PKT_NONE          0u
 #define INVALID_SOCKET    (-1)
 #define RX_HEADER_BYTES   8u       /* source IP, source port, padding */
+
+/* A wire connection keeps one unacknowledged segment cached and replays it
+ * when the driver polls `NET_TCP_RETRY_POLLS` times without an ACK. The wait
+ * is a bounded poll count rather than a clock because the stack has no timer
+ * callback; the driver polls in a tight loop, so the bound is deterministic. */
+#define NET_TCP_RETRY_POLLS 1024u
+#define NET_TCP_RETRIES     4u
+#define NET_TCP_EPHEMERAL   49152u
 
 typedef struct {
     uint32_t next;
@@ -83,6 +92,17 @@ static uint32_t stat_packets;
 static uint32_t stat_dropped;
 static int initialised;
 
+/* The single outstanding segment a wire TCP socket may have on the link. The
+ * stack is a bounded subset with one in-flight segment per stack, so keeping
+ * the last transmitted frame here (and replaying it) needs no allocation and
+ * no per-socket payload buffer. */
+static uint8_t tcp_tx_frame[NET_PKT_SIZE];
+static uint32_t tcp_tx_length;
+static uint32_t tcp_tx_wait;
+static uint32_t tcp_tx_retries;
+static uint32_t tcp_retransmits;
+static int tcp_tx_id = INVALID_SOCKET;
+
 /* -------------------------------------------------------------- utilities */
 
 uint16_t net_htons(uint16_t value) {
@@ -103,6 +123,38 @@ uint16_t net_checksum(const void *data, uint32_t length) {
         sum += ((uint32_t)bytes[i] << 8) | bytes[i + 1u];
     if (i < length) sum += (uint32_t)bytes[i] << 8;
     while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
+/* Accumulate big-endian 16-bit words into a running one's-complement sum.
+ * TCP's checksum covers the segment plus a pseudo-header, so it cannot use
+ * net_checksum() (which returns the complement of one buffer). */
+static void put16(uint8_t *at, uint16_t value);
+static void put32(uint8_t *at, uint32_t value);
+
+static uint32_t checksum_add(uint32_t sum, const uint8_t *bytes,
+                             uint32_t length) {
+    uint32_t i;
+
+    for (i = 0; i + 1u < length; i += 2u)
+        sum += ((uint32_t)bytes[i] << 8) | bytes[i + 1u];
+    if (i < length) sum += (uint32_t)bytes[i] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return sum;
+}
+
+static uint16_t tcp_checksum(uint32_t source, uint32_t destination,
+                             const uint8_t *segment, uint32_t length) {
+    uint8_t pseudo[12];
+    uint32_t sum;
+
+    put32(pseudo, source);
+    put32(pseudo + 4, destination);
+    pseudo[8] = 0;
+    pseudo[9] = NET_IPPROTO_TCP;
+    put16(pseudo + 10, net_htons((uint16_t)length));
+    sum = checksum_add(0, pseudo, sizeof(pseudo));
+    sum = checksum_add(sum, segment, length);
     return (uint16_t)(~sum & 0xFFFFu);
 }
 
@@ -205,6 +257,11 @@ int net_init(void) {
     stat_packets = 0;
     stat_dropped = 0;
     ping_reply_seen = 0;
+    tcp_tx_id = INVALID_SOCKET;
+    tcp_tx_length = 0;
+    tcp_tx_wait = 0;
+    tcp_tx_retries = 0;
+    tcp_retransmits = 0;
 
     loop = &interfaces[0];
     loop->used = 1;
@@ -721,7 +778,30 @@ int net_connect(int id, uint32_t ip, uint16_t port) {
     iface = net_iface_by_ip(ip);
     if (iface < 0) return NET_ERR;
     listener = find_bound(ip, port, NET_SOCK_STREAM);
-    if (listener < 0 || sockets[listener].state != NET_LISTEN) return NET_ERR;
+    if (listener < 0) {
+        /* No local listener, so this is a real connection: the SYN goes out
+         * through the interface that owns the destination address and the
+         * driver's polls replay it until the SYN-ACK arrives. The neighbour
+         * cache is usually warm from the link probe; asking for the ARP reply
+         * here lets the first retransmission complete a cold connect. */
+        if (iface <= 0) return NET_ERR;
+        s->local_ip = interfaces[iface].ip;
+        s->local_port = (uint16_t)(NET_TCP_EPHEMERAL +
+                                   (uint32_t)id * 17u);
+        s->remote_ip = ip;
+        s->remote_port = port;
+        s->seq = 1;
+        s->ack = 0;
+        s->state = NET_SYN_SENT;
+        s->peer = INVALID_SOCKET;
+        if (!net_arp_resolved(iface, ip, 0)) net_arp_request(iface, ip);
+        if (tcp_emit(id, TCP_FLAG_SYN, 0, 0) != NET_OK) {
+            s->state = NET_CLOSED;
+            return NET_ERR;
+        }
+        return NET_OK;
+    }
+    if (sockets[listener].state != NET_LISTEN) return NET_ERR;
 
     accepted = net_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
     if (accepted < 0) return NET_ERR;
@@ -907,6 +987,12 @@ int net_close(int id) {
 
     if (!valid_socket(id)) return NET_ERR;
     s = &sockets[id];
+    /* A wire stream says goodbye; the loopback connection is torn down
+     * locally like the rest of that test path. */
+    if (s->type == NET_SOCK_STREAM && s->peer == INVALID_SOCKET &&
+        (s->state == NET_ESTABLISHED || s->state == NET_CLOSE_WAIT))
+        (void)tcp_emit(id, TCP_FLAG_FIN | TCP_FLAG_ACK, 0, 0);
+    if (tcp_tx_id == id) tcp_tx_id = INVALID_SOCKET;
     while (s->rx_head) pkt_free(queue_pop(&s->rx_head, &s->rx_tail));
     s->used = 0;
     s->state = NET_CLOSED;
@@ -921,6 +1007,49 @@ uint32_t net_socket_rx_pending(int id) {
     return valid_socket(id) ? (sockets[id].rx_head ? 1u : 0u) : 0u;
 }
 
+/* Driver poll hook: replay the one unacknowledged wire segment after the
+ * retry interval. A driver that polls in a loop keeps a connection to an
+ * unreachable peer bounded: after NET_TCP_RETRIES replays the socket fails
+ * instead of waiting forever. */
+void net_tcp_service(void) {
+    net_socket_t *s;
+    uint8_t mac[6];
+    int iface;
+
+    if (tcp_tx_id < 0) return;
+    if (!valid_socket(tcp_tx_id)) {
+        tcp_tx_id = INVALID_SOCKET;
+        return;
+    }
+    if (tcp_tx_wait) {
+        tcp_tx_wait--;
+        if (tcp_tx_wait) return;
+    }
+    s = &sockets[tcp_tx_id];
+    iface = net_iface_by_ip(s->local_ip);
+    if (iface < 0) {
+        tcp_tx_id = INVALID_SOCKET;
+        return;
+    }
+    if (tcp_tx_retries >= NET_TCP_RETRIES) {
+        tcp_tx_id = INVALID_SOCKET;
+        s->state = NET_CLOSED;
+        return;
+    }
+    tcp_tx_retries++;
+    tcp_retransmits++;
+    /* Re-resolve the next hop: the first SYN may have gone out before the
+     * ARP reply arrived, and a stale zero MAC would be lost again. */
+    if (net_arp_resolved(iface, s->remote_ip, mac))
+        memcpy(tcp_tx_frame, mac, 6);
+    stat_packets++;
+    (void)interfaces[iface].transmit((uint32_t)iface, tcp_tx_frame,
+                                     tcp_tx_length);
+    tcp_tx_wait = NET_TCP_RETRY_POLLS;
+}
+
+uint32_t net_tcp_retransmits(void) { return tcp_retransmits; }
+
 /* --------------------------------------------------------------- protocol */
 
 static int tcp_emit(int id, uint32_t flags, const uint8_t *data,
@@ -929,15 +1058,13 @@ static int tcp_emit(int id, uint32_t flags, const uint8_t *data,
     uint8_t frame[NET_PKT_SIZE];
     uint8_t *eth, *ipv4, *tcp, *payload;
     uint32_t total, iface;
-    int peer;
 
     if (!valid_socket(id) || tx_depth >= 4u) {
         stat_dropped++;
         return NET_ERR;
     }
     s = &sockets[id];
-    peer = s->peer;
-    if (peer == INVALID_SOCKET && !(flags & TCP_FLAG_SYN)) return NET_ERR;
+    if (!s->remote_ip && !(flags & TCP_FLAG_SYN)) return NET_ERR;
     iface = net_iface_by_ip(s->local_ip ? s->local_ip : s->remote_ip);
     if (iface < 0) return NET_ERR;
     if (!s->local_ip) s->local_ip = interfaces[iface].ip;
@@ -967,49 +1094,105 @@ static int tcp_emit(int id, uint32_t flags, const uint8_t *data,
     tcp[12] = 0x50u;               /* five 32-bit words, no options */
     tcp[13] = (uint8_t)flags;
     put16(tcp + 14, net_htons(8192));
-    put16(tcp + 16, 0);            /* checksum disabled for the loopback path */
+    put16(tcp + 16, 0);
+    /* The pseudo-header names both endpoints, so the checksum is valid over
+     * loopback and over a real link alike. */
+    put16(tcp + 16,
+          net_htons(tcp_checksum(s->local_ip, s->remote_ip, tcp,
+                                 20u + length)));
     if (length) s->seq += length;
     if (flags & TCP_FLAG_SYN) s->seq++;
     stat_packets++;
     (void)interfaces[iface].transmit((uint32_t)iface, frame, 14u + length + 40u);
     tx_depth--;
+    if (s->peer == INVALID_SOCKET && (length || (flags & TCP_FLAG_SYN))) {
+        /* Keep the segment so net_tcp_service() can replay it. A pure ACK is
+         * not cached: it acknowledges a peer segment and is not retransmitted
+         * by this subset. */
+        memcpy(tcp_tx_frame, frame, 14u + length + 40u);
+        tcp_tx_length = 14u + length + 40u;
+        tcp_tx_id = id;
+        tcp_tx_wait = NET_TCP_RETRY_POLLS;
+        tcp_tx_retries = 0;
+    }
     return NET_OK;
 }
 
 static void tcp_input(int iface, const uint8_t *ipv4, const uint8_t *tcp,
-                      uint32_t payload_length) {
+                      uint32_t length) {
+    net_socket_t *s;
     uint16_t sport = net_htons(get16(tcp));
     uint16_t dport = net_htons(get16(tcp + 2));
     uint32_t seq = get32_be(tcp + 4);
     uint32_t ack = get32_be(tcp + 8);
     uint32_t flags = tcp[13];
     uint32_t from_ip = get32(ipv4 + 12);
+    uint32_t doff, data_length;
     int id;
 
     (void)iface;
-    (void)seq;
-    (void)ack;
+    if (length < 20u) {
+        stat_dropped++;
+        return;
+    }
+    doff = (uint32_t)(tcp[12] >> 4) * 4u;
+    if (doff < 20u || doff > length ||
+        tcp_checksum(get32(ipv4 + 12), get32(ipv4 + 16), tcp, length) != 0) {
+        stat_dropped++;
+        return;
+    }
+    data_length = length - doff;
     id = find_stream(get32(ipv4 + 16), dport, from_ip, sport);
     if (id < 0) {
         stat_dropped++;
         return;
     }
+    s = &sockets[id];
 
-    /* connect() completes the loopback handshake synchronously, so a data
-     * segment only has to be routed by destination port. A real link driver
-     * would also drive SYN/SYN-ACK/ACK here; that is a later slice. */
-    if (flags & TCP_FLAG_SYN) {
-        stat_dropped++;
+    /* connect() completes a loopback handshake synchronously, so that path
+     * only routes data by port and tears the peer down locally. */
+    if (s->peer != INVALID_SOCKET) {
+        if (flags & TCP_FLAG_SYN) {
+            stat_dropped++;
+            return;
+        }
+        if (data_length &&
+            (s->state == NET_ESTABLISHED || s->state == NET_CLOSE_WAIT))
+            deliver_payload(id, from_ip, sport, tcp + doff, data_length);
+        if (flags & TCP_FLAG_FIN) s->state = NET_CLOSE_WAIT;
         return;
     }
 
-    if (payload_length &&
-        (sockets[id].state == NET_ESTABLISHED ||
-         sockets[id].state == NET_CLOSE_WAIT)) {
-        deliver_payload(id, from_ip, sport, tcp + 20, payload_length);
+    if (flags & TCP_FLAG_RST) {
+        s->state = NET_CLOSED;
+        if (tcp_tx_id == id) tcp_tx_id = INVALID_SOCKET;
         return;
     }
-    if (flags & TCP_FLAG_FIN) sockets[id].state = NET_CLOSE_WAIT;
+    if (s->state == NET_SYN_SENT) {
+        if ((flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) ==
+                (TCP_FLAG_SYN | TCP_FLAG_ACK) && ack == s->seq) {
+            s->ack = seq + 1u;
+            s->state = NET_ESTABLISHED;
+            if (tcp_tx_id == id) tcp_tx_id = INVALID_SOCKET;
+            (void)tcp_emit(id, TCP_FLAG_ACK, 0, 0);
+        } else {
+            stat_dropped++;
+        }
+        return;
+    }
+    if ((flags & TCP_FLAG_ACK) && tcp_tx_id == id && ack == s->seq)
+        tcp_tx_id = INVALID_SOCKET;
+    if (data_length || (flags & TCP_FLAG_FIN)) {
+        if (s->state != NET_ESTABLISHED && s->state != NET_CLOSE_WAIT) {
+            stat_dropped++;
+            return;
+        }
+        if (data_length)
+            deliver_payload(id, from_ip, sport, tcp + doff, data_length);
+        s->ack = seq + data_length + ((flags & TCP_FLAG_FIN) ? 1u : 0u);
+        if (flags & TCP_FLAG_FIN) s->state = NET_CLOSE_WAIT;
+        (void)tcp_emit(id, TCP_FLAG_ACK, 0, 0);
+    }
 }
 
 static void udp_input(const uint8_t *ipv4, const uint8_t *udp,
@@ -1104,7 +1287,7 @@ int net_receive(int iface, const uint8_t *frame, uint32_t length) {
         break;
     case NET_IPPROTO_TCP:
         if (payload_length >= 20u)
-            tcp_input(iface, ipv4, ipv4 + header_length, payload_length - 20u);
+            tcp_input(iface, ipv4, ipv4 + header_length, payload_length);
         break;
     default:
         stat_dropped++;

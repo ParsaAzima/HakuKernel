@@ -240,6 +240,11 @@ void kernel_main(void) {
             klog_dec(rx);
             klog_write("\n");
         }
+        if (klog_begin(KLOG_INFO)) {
+            klog_write("NET-TCP-OK: real link port=8080 retransmits=");
+            klog_dec(net_tcp_retransmits());
+            klog_write("\n");
+        }
     } else {
         klog_log(KLOG_INFO, "NET-VIRTIO-SKIP: no virtio-net PCI device\n");
     }

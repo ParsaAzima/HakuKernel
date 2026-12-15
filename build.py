@@ -285,6 +285,44 @@ def _ipv4_checksum(data):
     return (~total) & 0xFFFF
 
 
+def _tcp_frame(source, destination, sport, dport, seq, ack, flags, data):
+    """One IPv4/TCP frame for the virtio link endpoint (EtherType prefix)."""
+    tcp = bytearray(20)
+    tcp[0:2] = sport.to_bytes(2, "big")
+    tcp[2:4] = dport.to_bytes(2, "big")
+    tcp[4:8] = seq.to_bytes(4, "big")
+    tcp[8:12] = ack.to_bytes(4, "big")
+    tcp[12] = 0x50                       # five 32-bit words, no options
+    tcp[13] = flags
+    tcp[14:16] = (8192).to_bytes(2, "big")
+    pseudo = (source + destination + b"\0\x06" +
+              (len(tcp) + len(data)).to_bytes(2, "big"))
+    tcp[16:18] = _ipv4_checksum(pseudo + bytes(tcp) + data).to_bytes(2, "big")
+
+    ip = bytearray(20)
+    ip[0] = 0x45
+    total = len(ip) + len(tcp) + len(data)
+    ip[2:4] = total.to_bytes(2, "big")
+    ip[4:6] = b"\x12\x34"
+    ip[8] = 64
+    ip[9] = 6
+    ip[12:16] = source
+    ip[16:20] = destination
+    ip[10:12] = _ipv4_checksum(bytes(ip)).to_bytes(2, "big")
+    return b"\x08\0" + bytes(ip) + bytes(tcp) + data
+
+
+def marker_retransmits(content, marker):
+    """True when `marker`'s line reports at least one segment replay."""
+    for line in content.splitlines():
+        if marker in line and "retransmits=" in line:
+            try:
+                return int(line.split("retransmits=", 1)[1].split()[0]) >= 1
+            except (IndexError, ValueError):
+                return False
+    return False
+
+
 def start_virtio_link(port_out=5560, port_in=5561):
     """Host-side endpoint for the guest's virtio-net link self-test.
 
@@ -341,6 +379,65 @@ def start_virtio_link(port_out=5560, port_in=5561):
         ip[10:12] = bytes([checksum >> 8, checksum & 0xFF])
         return b"\x08\0" + bytes(ip) + bytes(icmp)
 
+    # One minimal TCP server for the link test. The kernel asks for 12 bytes on
+    # port 8080; the reply is what the Haku marker checks. The first SYN is
+    # dropped on purpose so the guest's retry timer has to send it again: the
+    # marker's retransmits= field proves that path, not just the handshake.
+    link = {"dropped_syn": False, "peer": None, "server_seq": 0x4000,
+            "replied": False}
+
+    def reply_tcp(payload):
+        if len(payload) < 40 or (payload[0] >> 4) != 4 or payload[9] != 6:
+            return None
+        ihl = (payload[0] & 0x0F) * 4
+        if ihl < 20 or len(payload) < ihl + 20:
+            return None
+        tcp = payload[ihl:]
+        doff = (tcp[12] >> 4) * 4
+        if doff < 20 or len(tcp) < doff:
+            return None
+        guest, gateway = payload[12:16], payload[16:20]
+        sport = int.from_bytes(tcp[0:2], "big")
+        dport = int.from_bytes(tcp[2:4], "big")
+        if dport != 8080:
+            return None
+        pseudo = (guest + gateway + b"\0\x06" +
+                  len(tcp).to_bytes(2, "big") + tcp)
+        if _ipv4_checksum(pseudo) != 0:
+            return None                # the guest must compute a real checksum
+        seq = int.from_bytes(tcp[4:8], "big")
+        flags = tcp[13]
+        data = tcp[doff:]
+
+        def reply(server_seq, ack, flag, body=b""):
+            # Answers travel the other way: the 10.0.2.2 endpoint is the
+            # source and the guest address is the destination.
+            return _tcp_frame(gateway, guest, 8080, sport,
+                              server_seq, ack, flag, body)
+
+        if flags & 0x02 and not flags & 0x10:          # SYN
+            if not link["dropped_syn"]:
+                link["dropped_syn"] = True
+                return None
+            link["peer"] = sport
+            link["server_seq"] = 0x4001
+            return [reply(0x4000, seq + 1, 0x12)]
+        if link["peer"] is None:
+            return None
+        if flags & 0x01:                                # FIN
+            return [reply(link["server_seq"], seq + 1, 0x11)]
+        if data:
+            ack = seq + len(data)
+            if link["replied"]:
+                return [reply(link["server_seq"], ack, 0x10)]
+            link["replied"] = True
+            frames = [reply(link["server_seq"], ack, 0x10),
+                      reply(link["server_seq"], ack, 0x18,
+                            b"HAKU-TCP-REPLY")]
+            link["server_seq"] += len(b"HAKU-TCP-REPLY")
+            return frames
+        return None
+
     def serve():
         while not stop.is_set():
             try:
@@ -351,11 +448,23 @@ def start_virtio_link(port_out=5560, port_in=5561):
                 break
             if len(data) < 2:
                 continue
-            frame = (reply_arp(data[2:]) if data[:2] == b"\x08\x06" else
-                     reply_icmp(data[2:]) if data[:2] == b"\x08\0" else None)
+            payload = data[2:]
+            frame = None
+            if data[:2] == b"\x08\x06":
+                frame = reply_arp(payload)
+            elif data[:2] == b"\x08\0" and len(payload) >= 20:
+                if payload[9] == 1:
+                    frame = reply_icmp(payload)
+                elif payload[9] == 6:
+                    frame = reply_tcp(payload)
             if frame:
+                if isinstance(frame, (list, tuple)):
+                    frames = frame
+                else:
+                    frames = [frame]
                 try:
-                    sock.sendto(frame, guest)
+                    for one in frames:
+                        sock.sendto(one, guest)
                 except OSError:
                     break
 
@@ -812,7 +921,8 @@ def build_x64(py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 "HAKU64-MODULE-UNLOAD-OK", "HAKU64-LIBC-OK",
                 "HAKU64-NET-OK", "HAKU64-USER-NET-OK",
                 "HAKU64-NET-CONFIG-OK",
-                "HAKU64-VIRTIO-OK", "HAKU64-SELFTEST-OK"]
+                "HAKU64-VIRTIO-OK", "HAKU64-NET-TCP-OK",
+                "HAKU64-SELFTEST-OK"]
     ap64_markers = ["HAKU64-AP-CPU: running on 1",
                     "HAKU64-AP-TLS-OK", "HAKU64-AP-SIGNAL-OK",
                     "HAKU64-AP-SCHED-OK", "HAKU64-AP-EXIT-OK",
@@ -829,7 +939,8 @@ def build_x64(py, memory_mb, smp_cpus, mode, busybox64_path=None,
         # The host-side ARP/ICMP endpoint could not bind, so no NIC was
         # attached and the driver reports absence instead of failing.
         required = [m for m in required
-                    if m not in ("HAKU64-VIRTIO-OK", "HAKU64-NET-CONFIG-OK")]
+                    if m not in ("HAKU64-VIRTIO-OK", "HAKU64-NET-CONFIG-OK",
+                                 "HAKU64-NET-TCP-OK")]
         required.append("HAKU64-VIRTIO-SKIP: no virtio-net PCI device")
     if mode == "probe":
         # The probe replaces the library self-test as /INIT.ELF; only the boot
@@ -845,6 +956,8 @@ def build_x64(py, memory_mb, smp_cpus, mode, busybox64_path=None,
         log("X64 PROBE CHECK PASSED: " + ", ".join(required))
         return
     missing = [marker for marker in required if marker not in content]
+    if link_stop and not marker_retransmits(content, "HAKU64-NET-TCP-OK"):
+        missing.append("HAKU64-NET-TCP-OK without a retransmission")
     if "HAKU64-FAIL" in content:
         for line in content.splitlines():
             if "HAKU64-FAIL" in line:
@@ -1387,6 +1500,7 @@ def main():
             "NET-LOOPBACK-OK", # ICMP echo, UDP and TCP over the loopback stack
             "NET-CONFIG-OK",  # /etc/network static addressing applied to eth0
             "NET-VIRTIO-OK",  # ARP and ICMP over a real PCI virtio NIC
+            "NET-TCP-OK",     # TCP connect + retransmission over that NIC
             "USER-NET-OK",   # socket syscalls from ring 3 on loopback
             "T+1s",          # hardware timer IRQs arriving
             "T+2s",
@@ -1401,9 +1515,13 @@ def main():
             # No host-side ARP/ICMP endpoint means no NIC was attached; the
             # kernel reports the device as absent and the run skips the link.
             expected = [m for m in expected
-                        if m not in ("NET-VIRTIO-OK", "NET-CONFIG-OK")]
+                        if m not in ("NET-VIRTIO-OK", "NET-CONFIG-OK",
+                                     "NET-TCP-OK")]
             expected.append("NET-VIRTIO-SKIP: no virtio-net PCI device")
         missing = [m for m in expected if m not in content]
+        if mode == "headless" and link_stop and not marker_retransmits(
+                content, "NET-TCP-OK"):
+            missing.append("NET-TCP-OK without a retransmission")
         if "EXECVE-FAIL" in content:
             missing.append("successful execve did not return an error")
         if "KERNEL PANIC" in content:

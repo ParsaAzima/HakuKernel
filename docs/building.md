@@ -250,10 +250,15 @@ Both headless runs exercise the virtio-net driver against a deterministic
 host endpoint instead of relying on QEMU's slirp. `build.py` starts a UDP
 socket on `127.0.0.1:5560`, attaches `virtio-net-pci` with
 `-netdev socket,udp=127.0.0.1:5560,localaddr=127.0.0.1:5561`, and answers the
-guest's ARP request for `10.0.2.2` and its ICMP echo request from a background
-thread. The exchange proves a real PCI DMA round trip in both directions
-(`NET-VIRTIO-OK` / `HAKU64-VIRTIO-OK`) without depending on the host's slirp
-build. QEMU's
+guest's ARP request for `10.0.2.2`, its ICMP echo request, and its TCP
+connection from a background thread. The exchange proves a real PCI DMA round
+trip in both directions (`NET-VIRTIO-OK` / `HAKU64-VIRTIO-OK`) without
+depending on the host's slirp build. The same thread runs a minimal TCP server
+on port 8080: it drops the first SYN, completes the handshake on the
+retransmitted one, acknowledges `HAKU-TCP-REQ` and sends `HAKU-TCP-REPLY`, then
+answers the guest's `FIN`. The resulting `NET-TCP-OK` / `HAKU64-NET-TCP-OK`
+line carries a `retransmits=` count, and the harness fails the run unless it
+is at least 1, so the marker covers the replay path as well. QEMU's
 socket backend sends the guest's frames as an EtherType followed by the
 Layer-2 payload, so the responder parses the bytes after the first two and
 replies in the same form; on the way back into the guest QEMU supplies the

@@ -116,6 +116,13 @@ uint32_t net_socket_rx_pending(int id);
 uint32_t net_stat_packets(void);
 uint32_t net_stat_dropped(void);
 
+/* A polled NIC driver calls net_tcp_service() on every poll. It replays the
+ * one cached, unacknowledged TCP segment after a bounded wait, which is what
+ * retransmits a SYN or a data segment over a real link. net_tcp_retransmits()
+ * counts the replays, so a boot marker can prove the timer ran. */
+void net_tcp_service(void);
+uint32_t net_tcp_retransmits(void);
+
 /* Link-layer helpers for a real NIC: issue an ARP request for an IPv4
  * neighbour, read a resolved MAC from the small ARP cache, and build an
  * ICMP echo request frame. */

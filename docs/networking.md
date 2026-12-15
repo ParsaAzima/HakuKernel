@@ -22,11 +22,29 @@ protocol path. The stack implements:
 
 - IPv4 with a header checksum, plus ICMP echo request/reply;
 - UDP datagrams with source/destination ports;
-- a synchronous TCP subset: `connect` against a listening socket creates a
-  peer pair, and `send`/`recv` move in-order payload bytes; there is no
-  retransmission timer, window management or `TIME_WAIT` state yet;
+- TCP: `connect` against a listening socket creates a loopback peer pair
+  synchronously; `connect` against any other address sends a real SYN and the
+  driver's poll loop finishes the handshake. `send`/`recv` move in-order
+  payload bytes, one segment is kept in flight and replayed by
+  `net_tcp_service()` when the peer does not acknowledge it, and `close`
+  emits `FIN|ACK`. There is no receive window scaling, no out-of-order
+  reassembly, no `TIME_WAIT` state and no TCP options yet;
 - ARP request/reply with a four-entry neighbour cache, used only by a real
   interface: loopback has no link address and keeps a zero MAC.
+
+TCP segments carry a checksum over the IPv4 pseudo-header and the segment, and
+an inbound segment whose checksum does not verify is dropped. The loopback
+handshake stays synchronous because both endpoints live in one socket table;
+a wire connection is the state machine that the driver polls drive: it moves
+from `NET_SYN_SENT` to `NET_ESTABLISHED` on a matching `SYN|ACK`, then to
+`NET_CLOSE_WAIT` after the peer's `FIN`, and to `NET_CLOSED` on `RST`. Only
+one segment is kept outstanding (`tcp_tx_frame`), which keeps the
+retransmission logic to a single cached frame and bounds memory use. Because
+the stack has no timer callback, the retry interval is `NET_TCP_RETRY_POLLS`
+driver polls (1024) and `NET_TCP_RETRIES` replays (4) before the socket fails;
+`net_tcp_retransmits()` counts the replays. A retransmitted frame re-reads the
+next-hop MAC from the ARP cache, so a SYN sent before the ARP reply arrived
+still reaches the peer.
 
 The tables are bounded: `NET_MAX_IFACES` 4, `NET_MAX_SOCKETS` 16,
 `NET_MAX_BACKLOG` 4, `NET_PKT_SIZE` 1536 and `NET_PKT_COUNT` 32. A full pool
@@ -153,14 +171,21 @@ on x86-64. The NIC self-test (`virtio_net_self_test()`) clears the loopback
 echo flag, ARPs for the gateway, then sends an ICMP echo request and waits
 for a reply, proving a real PCI DMA round trip; it produces `NET-VIRTIO-OK`
 on i386 and `HAKU64-VIRTIO-OK` on x86-64, and a machine without a virtio
-device reports `NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP` instead of failing. The
-boot path applies `etc/network` first and prints `NET-CONFIG-OK` /
+device reports `NET-VIRTIO-SKIP`/`HAKU64-VIRTIO-SKIP` instead of failing. It
+then opens a stream socket to `10.0.2.2:8080`, sends `HAKU-TCP-REQ` and waits
+for `HAKU-TCP-REPLY`, which exercises the real handshake, checksums, payload
+delivery and close over the link: `NET-TCP-OK` / `HAKU64-NET-TCP-OK`, with a
+`retransmits=N` field from `net_tcp_retransmits()`. The boot path applies
+`etc/network` first and prints `NET-CONFIG-OK` /
 `HAKU64-NET-CONFIG-OK`, so the link test also proves the configured address
 is the one on the wire.
-The headless build attaches `virtio-net-pci` and answers the guest's ARP and
-ICMP frames from a host-side UDP endpoint (see
+The headless build attaches `virtio-net-pci` and answers the guest's ARP,
+ICMP and TCP frames from a host-side UDP endpoint (see
 [building](building.md#networking)), so the marker does not depend on a
-particular host's slirp behaviour. The user-library tests
+particular host's slirp behaviour. The endpoint drops the guest's first SYN on
+purpose and answers the retransmission, and `build.py` fails the run unless
+`retransmits=` is at least 1, so the marker proves the replay path and not only
+a handshake that happened to arrive. The user-library tests
 (`user/tests/libtest.c` and `user/tests/init64.c`) exercise the syscall path
 end to end — TCP bind/listen/connect/accept/send/recv and UDP
 bind/sendto/recvfrom, plus the `lo` `ifreq` queries and the `ENODEV` answer for
@@ -169,5 +194,7 @@ Both markers are required by `python build.py headless` on their respective
 ports.
 
 What is still missing: a DHCP client, a device interrupt path instead of
-polling, ARP cache aging, larger TCP payloads with retransmission, and
-userland tools such as `ping` and `wget` against a host service.
+polling, ARP cache aging, TCP listeners on a wire interface (an inbound SYN
+matches no socket and is dropped), a real retransmission timeout instead of a
+poll count, windowed/out-of-order receive, a retransmitted `FIN`, and userland
+tools such as `ping` and `wget` against a host service.

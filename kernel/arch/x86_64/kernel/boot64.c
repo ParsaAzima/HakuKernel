@@ -1993,6 +1993,9 @@ void kernel64_main(void) {
         k64_puts(" rx=");
         k64_dec(rx);
         k64_puts("\r\n");
+        k64_puts("HAKU64-NET-TCP-OK: real link port=8080 retransmits=");
+        k64_dec(net_tcp_retransmits());
+        k64_puts("\r\n");
     } else {
         k64_puts("HAKU64-VIRTIO-SKIP: no virtio-net PCI device\r\n");
     }

@@ -457,6 +457,10 @@ uint32_t virtio_net_poll(void) {
     uint32_t count = 0;
 
     if (!vn.active) return 0;
+    /* Replay a segment the peer has not acknowledged. The TCP client and the
+     * link self-test both drive the connection through this poll loop, so
+     * the retransmission timer is measured in polls rather than wall time. */
+    net_tcp_service();
     used = used_idx(vn.rx_ring);
     head = *used;
     while (vn.rx_seen != head && count < VQ_RX_BUFFERS) {
@@ -519,6 +523,58 @@ void virtio_net_stats(uint32_t *tx, uint32_t *rx) {
 
 /* ------------------------------------------------------------- self-test */
 
+/* The host endpoint of the headless harness answers this request on port 8080
+ * and drops the first SYN on purpose, so the TCP marker also proves the
+ * retransmission timer ran. */
+#define TCP_TEST_ADDRESS  0x0202000Au          /* 10.0.2.2, wire byte order */
+#define TCP_TEST_PORT     8080u
+static const char tcp_test_request[] = "HAKU-TCP-REQ";
+static const char tcp_test_reply[] = "HAKU-TCP-REPLY";
+
+static int tcp_link_test(void) {
+    uint8_t reply[64];
+    uint32_t spins;
+    uint32_t state;
+    int id, length;
+
+    id = net_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
+    if (id < 0) return 0;
+    if (net_connect(id, TCP_TEST_ADDRESS, TCP_TEST_PORT) != NET_OK) {
+        net_close(id);
+        return 0;
+    }
+    for (spins = 0; spins < VQ_POLL_LIMIT; spins++) {
+        (void)virtio_net_poll();
+        state = net_socket_state(id);
+        if (state == NET_ESTABLISHED) break;
+        if (state == NET_CLOSED) {
+            net_close(id);
+            return 0;
+        }
+        cpu_pause();
+    }
+    if (net_socket_state(id) != NET_ESTABLISHED) {
+        net_close(id);
+        return 0;
+    }
+    if (net_send(id, tcp_test_request, sizeof(tcp_test_request) - 1u)
+            != NET_OK) {
+        net_close(id);
+        return 0;
+    }
+    length = 0;
+    for (spins = 0; spins < VQ_POLL_LIMIT; spins++) {
+        (void)virtio_net_poll();
+        length = net_recv(id, reply, sizeof(reply));
+        if (length > 0) break;
+        if (length < 0 || net_socket_state(id) == NET_CLOSED) break;
+        cpu_pause();
+    }
+    net_close(id);
+    return length == (int)(sizeof(tcp_test_reply) - 1u) &&
+           memcmp(reply, tcp_test_reply, (size_t)length) == 0;
+}
+
 int virtio_net_self_test(void) {
     uint32_t spins;
     uint8_t frame[14u + 20u + 8u + 8u];
@@ -542,8 +598,9 @@ int virtio_net_self_test(void) {
         return -1;
     for (spins = 0; spins < VQ_POLL_LIMIT; spins++) {
         (void)virtio_net_poll();
-        if (net_echo_reply_seen()) return 1;
+        if (net_echo_reply_seen()) break;
         cpu_pause();
     }
-    return -1;
+    if (!net_echo_reply_seen()) return -1;
+    return tcp_link_test() ? 1 : -1;
 }
