@@ -776,18 +776,19 @@ def build_x64(py, memory_mb, smp_cpus, mode, busybox64_path=None,
         return
 
     if mode == "shell":
+        if not boot_check:
+            # Interactive: hand the console to busybox in a QEMU window with
+            # the PS/2 keyboard, exactly like `run` does for the 32-bit image.
+            log("Booting Haku x86-64 in QEMU (close the window to return)...")
+            log("busybox ash is pid 1: type a command at the prompt, exit to stop")
+            subprocess.run(base)
+            return
         if os.path.exists(serial):
             os.remove(serial)
         proc = subprocess.Popen(base + ["-display", "none",
                                         "-serial", f"file:{serial}"])
-        reached = True
-        if boot_check:
-            timeout = float(os.environ.get("HAKU_SHELL_TIMEOUT", "300"))
-            reached = wait_for_serial(serial, "X64-SHELL-DONE", timeout)
-        else:
-            # Interactive runs are driven by the person at the QEMU window;
-            # give the shell a moment to reach the prompt before returning.
-            time.sleep(2)
+        timeout = float(os.environ.get("HAKU_SHELL_TIMEOUT", "300"))
+        reached = wait_for_serial(serial, "X64-SHELL-DONE", timeout)
         proc.kill()
         proc.wait()
         with open(serial, errors="replace") as f:

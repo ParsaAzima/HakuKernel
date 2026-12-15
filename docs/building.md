@@ -284,9 +284,10 @@ this mode. The 64-bit RAM filesystem has no symlinks, so the setup uses
 (`busybox <applet>`) instead of `--install -s /bin`. `shell --check` asserts
 `HAKU64-INIT-OK`, the prompt, a PATH lookup, `cat /HELLO.TXT`, `ls /`, `ps`,
 a `sh -i` job-control marker and a forked pipeline, then prints
-`X64 SHELL CHECK PASSED`. `run` leaves the same shell on the framebuffer with
-the PS/2 keyboard. `--cmd=TEXT` replaces the boot command line, and
-`HAKU_SHELL_TIMEOUT` (default 300 s) bounds the run.
+`X64 SHELL CHECK PASSED`. Without `--check` the same command opens the QEMU
+window with the shell on the framebuffer and the PS/2 keyboard, and returns
+when the window is closed; `--cmd=TEXT` replaces the boot command line, and
+`HAKU_SHELL_TIMEOUT` (default 300 s) bounds the `--check` run.
 
 busybox belongs to someone else, so it is cached under `build/` and never
 committed: `tools/getbusybox64.py` fetches Alpine's static x86-64 build on
