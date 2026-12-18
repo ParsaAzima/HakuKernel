@@ -291,8 +291,10 @@ from `0x50520000` without generating the file, and every mutation answers
 At boot, `initramfs64.c` reads `/disk/INITRD`, parses the cpio "newc" archive
 and creates each entry through the ordinary descriptor path, so the archive
 obeys the same name and space rules as a user program. It understands regular
-files and directories; this port has no symlink syscalls. An image without
-the archive falls back to mounting FAT12 at `/`.
+files, directories and symlinks (a link entry's payload is its target), and
+the RAM root serves `symlink`/`readlink` with an eight-hop resolver that
+follows absolute targets across mount points. An image without the archive
+falls back to mounting FAT12 at `/`.
 `python build.py headless` builds `build/haku64_fs.img` with
 `tools/mkfat12.py --empty` on every run, seeds `INITRD` plus the disk's own
 `HELLO.TXT`, `PATTERN.BIN`, `USER.ELF`, `INIT.ELF` and `X64MOD.HKM`, attaches
@@ -514,7 +516,10 @@ writable, a file is readable while its position is below the size, and a
 positive timeout is spent in tick slices; a `poll` on a pipe waits for the peer
 to move data (or for the timeout), while an infinite `select` with nothing
 ready returns 0 rather than blocking. `wait4`, `nanosleep` and `poll` also
-return `-EINTR` for a pending signal; symlinks are still missing.
+return `-EINTR` for a pending signal. Symlinks live on the RAM root only:
+`fs64_resolve_links` expands a final link (eight hops, absolute targets may
+cross onto the FAT volume) for `open`, `stat` and `execve`, while `lstat`,
+`statx(AT_SYMLINK_NOFOLLOW)` and `readlink` describe the link itself.
 
 The 64-bit path now has an ELF64 loader, a FAT12 data disk at `/disk`, a RAM
 initramfs root at `/`, procfs at `/proc`, a `/dev` with `null`, `zero`,
@@ -522,12 +527,11 @@ initramfs root at `/`, procfs at `/proc`, a `/dev` with `null`, `zero`,
 syscall table, a module loader with device and filesystem registration, and a
 user C library (`user/lib64`) with `/INIT.ELF` as the first real ring-3
 program. Its console now has a canonical line discipline and the kernel-log
-latch, and it now runs a static x86-64 musl busybox applet, but there is no
-x86-64 shell yet, so the interactive side still runs on the 32-bit image.
-[The roadmap](../ROADMAP.md)
-(milestones 1 to 4) lists the remaining stages: job control and the interactive
-shell. The 64-bit sources are excluded from the 32-bit link line, so both
-targets build from one tree.
+latch, and it runs a static x86-64 musl busybox as the interactive shell
+(`python build.py shell`), with the full applet layout through RAM-root
+symlinks and a standard 16-colour SGR console on both ports.
+[The roadmap](../ROADMAP.md) lists the remaining stages. The 64-bit sources
+are excluded from the 32-bit link line, so both targets build from one tree.
 
 `kernel/arch/x86_64/elf/elf64.c` follows the 32-bit loader's rules — validate
 the whole image before mapping, accept only static `ET_EXEC`, require

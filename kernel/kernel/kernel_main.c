@@ -52,6 +52,13 @@ void kernel_main(void) {
         klog_log(KLOG_ERROR,
                  "TERMINAL-CSI-FAIL: ESC[6n was not answered\n");
     }
+    if (terminal_ansi_self_test()) {
+        klog_log(KLOG_INFO,
+                 "ANSI-OK: 16-colour SGR palette\n");
+    } else {
+        klog_log(KLOG_ERROR,
+                 "ANSI-FAIL: SGR colour state wrong\n");
+    }
     klog_self_test();
 
     idt_init();

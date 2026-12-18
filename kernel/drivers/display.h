@@ -21,6 +21,12 @@ typedef struct display_ops {
      * track a cursor. */
     void (*cursor_up)(uint32_t rows);
     void (*cursor_col)(uint32_t col); /* 0-based column in the current row */
+    /* Set the colours new characters are drawn with, as indices 0..15 into
+     * the standard 16-colour palette (ANSI order: 0 black, 1 red, 2 green,
+     * 3 yellow, 4 blue, 5 magenta, 6 cyan, 7 white, 8..15 the bright forms).
+     * NULL on a backend with no colour control. Already-drawn cells keep
+     * their colours, like every real terminal. */
+    void (*set_colors)(uint8_t fg, uint8_t bg);
 } display_ops_t;
 
 /* Select the VGA text backend and clear the screen. */
@@ -38,5 +44,8 @@ int display_cursor(uint32_t *row, uint32_t *col);
 /* Relative cursor moves for a line editor redrawing wrapped text. */
 void display_cursor_up(uint32_t rows);
 void display_cursor_col(uint32_t col);
+/* Colours for new output, as palette indices 0..15. A no-op when the active
+ * backend has no colour control. */
+void display_set_colors(uint8_t fg, uint8_t bg);
 
 #endif

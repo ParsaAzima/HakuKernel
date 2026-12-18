@@ -90,7 +90,7 @@ static int user_page64(u64 space, u64 address, u64 *phys, int need_write) {
     u64 page;
     int writable, user;
 
-    if (address < K64_USER_BASE || address >= K64_USER_END) return 0;
+    if (!K64_USER_ADDRESS(address)) return 0;
     if (!paging64_query_space(space, address, &page, &writable, &user))
         return 0;
     if (!user) return 0;
@@ -233,9 +233,11 @@ typedef char sys64_statx_must_be_256_bytes[
 #define SYS64_S_IFDIR 0x4000u
 #define SYS64_S_IFCHR 0x2000u
 #define SYS64_S_IFIFO 0x1000u
+#define SYS64_S_IFLNK 0xA000u
 #define SYS64_DT_CHR  2u
 #define SYS64_DT_DIR  4u
 #define SYS64_DT_REG  8u
+#define SYS64_DT_LNK  10u
 
 /* Copy one NUL-terminated path out of user memory, one page at a time.
  * Returns the byte length (without the terminator) or a negative errno. */
@@ -347,15 +349,22 @@ static void sys64_fill_stat(sys64_stat_t *st, u64 size, u32 ino, int kind) {
         st->st_mode = SYS64_S_IFCHR | 0666u;
     else if (kind == FS64_KIND_FIFO)
         st->st_mode = SYS64_S_IFIFO | 0666u;
+    else if (kind == FS64_KIND_LINK)
+        st->st_mode = SYS64_S_IFLNK | 0777u;
     else
-        st->st_mode = SYS64_S_IFREG | 0644u;
+        /* Neither FAT12 nor the RAM root has an execute bit, and the port
+         * has always treated a regular file as runnable (the 32-bit VFS
+         * reports 0755 for the same reason): a shell has to be able to
+         * exec a $PATH candidate. */
+        st->st_mode = SYS64_S_IFREG | 0755u;
     st->st_blksize = 512;
     st->st_size = (s64)size;
     st->st_blocks = (s64)((size + 511u) / 512u);
 }
 
-/* stat/lstat/newfstatat. `dirfd` is resolved through the descriptor table;
- * symlinks do not exist, so AT_SYMLINK_NOFOLLOW changes nothing. */
+/* stat/lstat/newfstatat. `dirfd` is resolved through the descriptor table.
+ * AT_SYMLINK_NOFOLLOW is what separates lstat from stat: the RAM root can
+ * hold a link, and lstat reports the link itself (S_IFLNK, target length). */
 static u64 sys64_stat_path(int id, int dirfd, u64 user_path, u64 user_buf,
                            u64 flags) {
     char path[K64_PATH_MAX + 1];
@@ -373,7 +382,9 @@ static u64 sys64_stat_path(int id, int dirfd, u64 user_path, u64 user_buf,
     } else {
         result = resolve64_path(id, dirfd, space, user_path, path);
         if (result < 0) return (u64)result;
-        result = fs64_stat_path(path, &size, &ino, &kind);
+        result = (flags & K64_AT_SYMLINK_NOFOLLOW)
+                     ? fs64_lstat_path(path, &size, &ino, &kind)
+                     : fs64_stat_path(path, &size, &ino, &kind);
     }
     if (result < 0) return (u64)result;
 
@@ -416,7 +427,9 @@ static u64 sys64_statx(int id, int dirfd, u64 user_path, u64 flags,
     } else {
         result = resolve64_path(id, dirfd, space, user_path, path);
         if (result < 0) return (u64)result;
-        result = fs64_stat_path(path, &size, &ino, &kind);
+        result = (flags & K64_AT_SYMLINK_NOFOLLOW)
+                     ? fs64_lstat_path(path, &size, &ino, &kind)
+                     : fs64_stat_path(path, &size, &ino, &kind);
     }
     if (result < 0) return (u64)result;
 
@@ -432,7 +445,9 @@ static u64 sys64_statx(int id, int dirfd, u64 user_path, u64 flags,
                                    ? (SYS64_S_IFCHR | 0666u)
                                    : (kind == FS64_KIND_FIFO)
                                          ? (SYS64_S_IFIFO | 0666u)
-                                         : (SYS64_S_IFREG | 0644u));
+                                         : (kind == FS64_KIND_LINK)
+                                               ? (SYS64_S_IFLNK | 0777u)
+                                               : (SYS64_S_IFREG | 0755u));
     out.stx_ino = ino;
     out.stx_size = size;
     out.stx_blocks = (size + 511u) / 512u;
@@ -443,9 +458,10 @@ static u64 sys64_statx(int id, int dirfd, u64 user_path, u64 flags,
     return 0;
 }
 
-/* access(2)/faccessat(2): FAT12 has no permission bits, so existence is the
- * only real question; X_OK is refused on regular files because nothing here
- * is marked executable. */
+/* access(2)/faccessat(2): FAT12 and the RAM root have no permission bits, so
+ * existence is the only real question. X_OK succeeds for regular files too:
+ * the port reports them as 0755, because a shell has to be able to exec a
+ * $PATH candidate (and busybox links are regular-file targets). */
 static u64 sys64_access(int id, int dirfd, u64 user_path, u64 mode) {
     char path[K64_PATH_MAX + 1];
     u64 size;
@@ -458,24 +474,28 @@ static u64 sys64_access(int id, int dirfd, u64 user_path, u64 mode) {
     if (result < 0) return (u64)result;
     result = fs64_stat_path(path, &size, &ino, &kind);
     if (result < 0) return (u64)result;
-    if ((mode & K64_X_OK) && kind != FS64_KIND_DIR)
-        return (u64)0 - SYS64_EACCES;
+    (void)kind;
     return 0;
 }
 
-/* chdir/fchdir/getcwd. */
+/* chdir/fchdir/getcwd. The stored cwd is the expanded path, so a later
+ * relative lookup from inside a link-named directory starts at the real
+ * directory rather than at the link. */
 static u64 sys64_chdir(int id, u64 user_path) {
     char path[K64_PATH_MAX + 1];
+    char resolved[K64_PATH_MAX + 1];
     u64 size;
     u32 ino;
     int kind, result;
 
     result = resolve64_path(id, K64_AT_FDCWD, current_space(), user_path, path);
     if (result < 0) return (u64)result;
-    result = fs64_stat_path(path, &size, &ino, &kind);
+    result = fs64_resolve_links(path, resolved);
+    if (result < 0) return (u64)result;
+    result = fs64_stat_path(resolved, &size, &ino, &kind);
     if (result < 0) return (u64)result;
     if (kind != FS64_KIND_DIR) return (u64)0 - SYS64_ENOTDIR;
-    result = task64_set_cwd(id, path);
+    result = task64_set_cwd(id, resolved);
     return result < 0 ? (u64)result : 0;
 }
 
@@ -558,6 +578,7 @@ static u64 sys64_getdents64(int id, u64 fd, u64 user_buffer, u64 count) {
         *(u16 *)(record + 16) = (u16)reclen;
         record[18] = (u8)(kind == FS64_KIND_DIR ? SYS64_DT_DIR
                         : kind == FS64_KIND_CHAR ? SYS64_DT_CHR
+                        : kind == FS64_KIND_LINK ? SYS64_DT_LNK
                                                  : SYS64_DT_REG);
         memcpy(record + 19, name, namelen + 1u);
         memcpy(stage + staged, record, reclen);
@@ -1372,6 +1393,48 @@ static u64 sys64_mkdirat(int id, int dirfd, u64 path) {
     return (u64)fs64_create_dir(name);
 }
 
+/* symlink(target, linkpath): the target is stored verbatim. A relative
+ * target is resolved against the directory holding the link (fs64's
+ * resolver does the splicing), which is exactly what busybox's
+ * `--install -s /bin` writes: "busybox" next to the links it creates. */
+static u64 sys64_symlink_at(int id, u64 user_target, int dirfd,
+                            u64 user_path) {
+    char target[K64_PATH_MAX + 1];
+    char path[K64_PATH_MAX + 1];
+    u64 space = current_space();
+    s64 length;
+    int result;
+
+    length = copy_user_path64(space, user_target, target);
+    if (length < 0) return (u64)length;
+    if (length == 0) return (u64)0 - SYS64_EINVAL;
+    result = resolve64_path(id, dirfd, space, user_path, path);
+    if (result < 0) return (u64)result;
+    result = fs64_symlink(target, path);
+    return result < 0 ? (u64)result : 0;
+}
+
+/* readlink(path, buf, size): copy the stored target without a terminator.
+ * Truncation keeps the shortened length, as Linux reports it, so a caller
+ * that guesses its buffer size still learns it was cut off. */
+static u64 sys64_readlink_at(int id, int dirfd, u64 user_path, u64 user_buf,
+                             u64 size) {
+    char path[K64_PATH_MAX + 1];
+    char target[K64_PATH_MAX + 1];
+    u64 space = current_space();
+    u32 length = 0;
+    int result;
+
+    if (size > K64_PATH_MAX) size = K64_PATH_MAX;
+    result = resolve64_path(id, dirfd, space, user_path, path);
+    if (result < 0) return (u64)result;
+    result = fs64_readlink(path, target, (u32)size, &length);
+    if (result < 0) return (u64)result;
+    if (length && !copy_to_user64(space, user_buf, target, length))
+        return (u64)0 - SYS64_EFAULT;
+    return length;
+}
+
 /* console64: is input worth waking a parked reader for? Called by
  * sched64_park_until() with the task lock held, which is how a keystroke that
  * lands between the empty check and the park is still seen. A queued key that
@@ -1387,9 +1450,10 @@ static int console_data_ready(void) {
  * echo and EOF are the line discipline's, not this dispatcher's. A process
  * group that is not the console's foreground group gets SIGTTIN instead of a
  * read, which is the read half of job control; POSIX's rule that a blocked or
- * ignored SIGTTIN turns the stop into a plain EIO failure is kept. No line
- * yet parks the task with -EAGAIN; IRQ1 wakes it and the caller retries,
- * which is the same contract the 32-bit console uses for its blocking read. */
+ * ignored SIGTTIN turns the stop into a plain EIO failure is kept. With no
+ * line yet the read blocks, exactly like the 32-bit console: the task parks
+ * on the key IRQ and restarts the syscall when it wakes, so the caller never
+ * sees EAGAIN. */
 static regs64_t *sys64_console_read(regs64_t *frame) {
     u8 line[64];
     u64 count = frame->rdx;
@@ -1422,19 +1486,37 @@ static regs64_t *sys64_console_read(regs64_t *frame) {
         }
     }
 
-    (void)tty64_pump(id, &interrupted);
-    /* ^C must not park: the task would sleep with SIGINT pending, and a
-     * parked task is not on the run queue to receive it. Failing with EINTR
-     * returns to user mode, where the signal frame is built. */
-    if (interrupted) {
-        frame->rax = (u64)0 - SYS64_EINTR;
-        return frame;
-    }
-    if (!tty64_take_line(line, (u32)count, &copied)) {
+    /* A terminal read blocks until a line is finished. This scheduler resumes
+     * a parked task at the ring-3 frame it saved, so a plain park would hand
+     * EAGAIN to the caller; busybox ash expects a blocking tty and treats that
+     * as end-of-file. Instead the park rewinds RIP over the two-byte SYSCALL
+     * (or INT 0x80) instruction and puts the syscall number back in RAX: IRQ1
+     * wakes the task, ring 3 re-issues read() with the same arguments, and this
+     * handler runs again. The loop also consumes a key that landed between the
+     * empty check and the park. */
+    for (;;) {
+        regs64_t *next;
         int parked = 0;
-        return sched64_park_until(frame, K64_CONSOLE_WAIT_ADDR,
-                                  (u64)0 - SYS64_EAGAIN,
+
+        (void)tty64_pump(id, &interrupted);
+        /* ^C must not park: the task would sleep with SIGINT pending, and a
+         * parked task is not on the run queue to receive it. Failing with
+         * EINTR returns to user mode, where the signal frame is built. */
+        if (interrupted) {
+            frame->rax = (u64)0 - SYS64_EINTR;
+            return frame;
+        }
+        if (tty64_take_line(line, (u32)count, &copied)) break;
+
+        frame->rip -= 2;
+        next = sched64_park_until(frame, K64_CONSOLE_WAIT_ADDR,
+                                  (u64)K64_SYS_READ,
                                   console_data_ready, &parked);
+        if (parked) return next;
+        /* The queue filled before the park took effect: undo the rewind and
+         * consume it in the kernel rather than restarting the syscall. */
+        frame->rip += 2;
+        if (frame->rax) return frame;   /* park refused (scheduler off) */
     }
 
     /* copied can be zero: ^D on an empty line is end-of-file, and the read
@@ -3490,6 +3572,26 @@ regs64_t *sys64_dispatch(regs64_t *frame) {
                                 frame->rdx);
         break;
 
+    case K64_SYS_SYMLINK:
+        result = sys64_symlink_at(sched64_current(), frame->rdi,
+                                  K64_AT_FDCWD, frame->rsi);
+        break;
+
+    case K64_SYS_SYMLINKAT:
+        result = sys64_symlink_at(sched64_current(), frame->rdi,
+                                  (int)frame->rsi, frame->rdx);
+        break;
+
+    case K64_SYS_READLINK:
+        result = sys64_readlink_at(sched64_current(), K64_AT_FDCWD,
+                                   frame->rdi, frame->rsi, frame->rdx);
+        break;
+
+    case K64_SYS_READLINKAT:
+        result = sys64_readlink_at(sched64_current(), (int)frame->rdi,
+                                   frame->rsi, frame->rdx, frame->r10);
+        break;
+
     case K64_SYS_RENAME:
         result = sys64_renameat(sched64_current(), K64_AT_FDCWD, frame->rdi,
                                 K64_AT_FDCWD, frame->rsi, 0);
@@ -3993,6 +4095,15 @@ regs64_t *sys64_dispatch(regs64_t *frame) {
         break;
 
     case K64_SYS_FORK:
+        return sched64_fork(frame, 0, 0);
+
+    case K64_SYS_VFORK:
+        /* musl's vfork() is raw syscall 58. A copy-on-write fork gives the
+         * child the same snapshot without sharing writable memory, which is
+         * safe for ash's command substitution and popen paths: they only
+         * need the child to inherit the state and run to exec or _exit.
+         * Without this case ash sees -1, treats it as a child pid and waits
+         * forever on a process that never existed. */
         return sched64_fork(frame, 0, 0);
 
     case K64_SYS_CLONE:

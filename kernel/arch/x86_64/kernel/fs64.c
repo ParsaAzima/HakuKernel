@@ -130,6 +130,8 @@ static char dir_paths[FS64_DESC_MAX][K64_FS_PATH_MAX + 1];
 #define FS64_EMFILE   24
 #define FS64_ENOSPC   28
 #define FS64_ENOTEMPTY 39
+#define FS64_ENAMETOOLONG 36
+#define FS64_ELOOP    40
 #define FS64_EROFS    30
 
 static int fat_error(int result) {
@@ -588,14 +590,20 @@ u64 fs64_read(int file, u64 offset, void *dst, u64 count) {
  * bounded by the ramfs file limit. Returns the size and sets *image, or
  * returns a negative errno and leaves *image alone. */
 s64 fs64_load_image(const char *path, u8 **image, u64 cap) {
+    char resolved[K64_FS_PATH_MAX + 1];
     char rel[VFS64_REL_MAX];
     u32 backend, mount = 0;
     u8 *buffer;
     u64 size;
+    int link_result;
 
     if (!path || !*path || !image) return -FS64_EINVAL;
     *image = 0;
-    if (vfs64_resolve_mount(path, &backend, rel, &mount) != 0)
+    /* A PATH lookup reaches an applet through /bin/<name> -> /disk/BUSYBOX,
+     * so execve has to follow the link before the backend is chosen. */
+    link_result = fs64_resolve_links(path, resolved);
+    if (link_result < 0) return link_result;
+    if (vfs64_resolve_mount(resolved, &backend, rel, &mount) != 0)
         return -FS64_ENOENT;
 
     if (backend == VFS64_MOUNT_RAM) {
@@ -872,7 +880,113 @@ int fs64_rmdir(const char *path) {
     return fat_error(fat12_dir_remove(rel[0] ? rel : "/"));
 }
 
+/* Expand the last path component when it is a RAM symlink. The target is
+ * resolved through the mount table, so an absolute target may cross from the
+ * RAM root onto the FAT volume (`/bin/ls -> /disk/BUSYBOX`), and a relative
+ * target is spliced into the directory that holds the link (`/bin/ls ->
+ * busybox` becomes `/bin/busybox`). Eight hops is the same bound the 32-bit
+ * VFS uses. A path that is not a link is copied unchanged; a missing path is
+ * left for the caller's backend to report, so error codes stay the caller's.
+ * Runs without a lock: ramfs lookups take no lock and only the final node is
+ * examined, so a concurrent unlink can at worst turn the expansion into the
+ * caller's ENOENT. */
+int fs64_resolve_links(const char *path, char out[K64_FS_PATH_MAX + 1]) {
+    char current[K64_FS_PATH_MAX + 1];
+    char rel[VFS64_REL_MAX];
+    char target[RAMFS64_LINK_MAX + 1];
+    u32 length = 0;
+
+    if (!path) return -FS64_EINVAL;
+    while (path[length]) {
+        if (length >= K64_FS_PATH_MAX) return -FS64_ENAMETOOLONG;
+        current[length] = path[length];
+        length++;
+    }
+    current[length] = 0;
+
+    for (u32 hop = 0; hop < 8u; hop++) {
+        u32 backend, node, ino, target_length = 0;
+        int kind, result;
+
+        if (vfs64_resolve(current, &backend, rel) != 0) break;
+        if (backend != VFS64_MOUNT_RAM) break;
+        result = ramfs64_lookup(rel[0] ? rel : "/", &node, &kind, 0, &ino);
+        if (result < 0 || kind != FS64_KIND_LINK) break;
+        result = ramfs64_readlink(rel[0] ? rel : "/", target,
+                                  RAMFS64_LINK_MAX, &target_length);
+        if (result < 0 || target_length == 0) return -FS64_EIO;
+        target[target_length] = 0;
+
+        if (target[0] == '/') {
+            if (target_length > K64_FS_PATH_MAX) return -FS64_ENAMETOOLONG;
+            memcpy(current, target, target_length + 1u);
+        } else {
+            /* Replace the last component, keeping the link's directory. */
+            u32 slash = 0;
+
+            for (u32 i = 0; i < length; i++)
+                if (current[i] == '/') slash = i + 1u;
+            if (slash + target_length > K64_FS_PATH_MAX)
+                return -FS64_ENAMETOOLONG;
+            memcpy(current + slash, target, target_length + 1u);
+        }
+        length = 0;
+        while (current[length]) length++;
+    }
+
+    /* Either the final component is not a link or the hop budget ran out;
+     * the second case is only visible when the loop ended on a link. */
+    if (length) {
+        u32 backend, node, ino;
+        int kind;
+
+        if (vfs64_resolve(current, &backend, rel) == 0 &&
+            backend == VFS64_MOUNT_RAM &&
+            ramfs64_lookup(rel[0] ? rel : "/", &node, &kind, 0, &ino) == 0 &&
+            kind == FS64_KIND_LINK)
+            return -FS64_ELOOP;
+    }
+    if (length > K64_FS_PATH_MAX) return -FS64_ENAMETOOLONG;
+    memcpy(out, current, length + 1u);
+    return 0;
+}
+
+int fs64_symlink(const char *target, const char *path) {
+    char rel[VFS64_REL_MAX];
+    u32 backend;
+
+    if (!path || !*path || !target || !*target) return -FS64_EINVAL;
+    if (vfs64_resolve(path, &backend, rel) != 0) return -FS64_ENOENT;
+    if (backend != VFS64_MOUNT_RAM) return -FS64_EROFS;
+    return ramfs64_symlink(target, rel[0] ? rel : "/");
+}
+
+int fs64_readlink(const char *path, char *buffer, u32 size, u32 *out_length) {
+    char rel[VFS64_REL_MAX];
+    u32 backend;
+
+    if (out_length) *out_length = 0;
+    if (!path || !*path || !buffer) return -FS64_EINVAL;
+    if (vfs64_resolve(path, &backend, rel) != 0) return -FS64_ENOENT;
+    if (backend != VFS64_MOUNT_RAM) return -FS64_EINVAL;
+    return ramfs64_readlink(rel[0] ? rel : "/", buffer, size, out_length);
+}
+
+/* The expanded lookup every caller that follows links uses: a final symlink
+ * is replaced by its target before the backend is asked. A missing path is
+ * copied through unchanged, so the backend still reports the caller's
+ * ENOENT. */
 int fs64_stat_path(const char *path, u64 *size, u32 *ino, int *kind) {
+    char resolved[K64_FS_PATH_MAX + 1];
+    int result;
+
+    result = fs64_resolve_links(path, resolved);
+    if (result < 0) return result;
+    return fs64_lstat_path(resolved, size, ino, kind);
+}
+
+/* The unexpanded lookup, for lstat and for the resolver itself. */
+int fs64_lstat_path(const char *path, u64 *size, u32 *ino, int *kind) {
     fat12_stat_t st;
     char rel[VFS64_REL_MAX];
     u32 backend, mount_index = 0;
@@ -1257,9 +1371,10 @@ static void dir_path_set(fs64_desc_t *desc, const char *path) {
 int fs64_open_fd(int task, const char *path, u64 flags, int *error) {
     fs64_cache_t *slot;
     fs64_desc_t *desc;
+    char resolved_path[K64_FS_PATH_MAX + 1];
     char rel[VFS64_REL_MAX];
     u32 kind, mount_index = 0;
-    int fd, resolved;
+    int fd, resolved, link_result;
     u8 fat_flags = FAT12_OPEN_READ | FAT12_OPEN_WRITE;
     u32 access = (u32)(flags & 3u);
 
@@ -1277,6 +1392,20 @@ int fs64_open_fd(int task, const char *path, u64 flags, int *error) {
         if (error) *error = -FS64_EINVAL;
         return -1;
     }
+    /* Opening a path that names a symlink opens the target. O_CREAT|O_EXCL
+     * is the exception: the link itself already exists, so POSIX reports
+     * EEXIST instead of creating the target. */
+    if ((flags & K64_O_CREAT) && (flags & K64_O_EXCL) &&
+        fs64_lstat_path(path, 0, 0, 0) == 0) {
+        if (error) *error = -FS64_EEXIST;
+        return -1;
+    }
+    link_result = fs64_resolve_links(path, resolved_path);
+    if (link_result < 0) {
+        if (error) *error = link_result;
+        return -1;
+    }
+    path = resolved_path;
     if (vfs64_resolve_mount(path, &kind, rel, &mount_index) != 0) {
         if (error) *error = -FS64_ENOENT;
         return -1;

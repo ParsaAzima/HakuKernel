@@ -77,6 +77,31 @@ static uint32_t compose(uint32_t r, uint32_t g, uint32_t b) {
            channel(b, fb_b_size, fb_b_pos);
 }
 
+/* The standard 16-colour palette (the Linux VGA defaults every distro
+ * console ships): ANSI order 0..7, then the bright forms 8..15. The x86-64
+ * and i386 consoles share this table, so `ls` colours look identical on
+ * both ports. SGR 0 (reset) returns to indices 7 on 0. */
+static const uint8_t fb_palette[16][3] = {
+    {0x00, 0x00, 0x00}, {0xAA, 0x00, 0x00}, {0x00, 0xAA, 0x00},
+    {0xAA, 0x55, 0x00}, {0x00, 0x00, 0xAA}, {0xAA, 0x00, 0xAA},
+    {0x00, 0xAA, 0xAA}, {0xAA, 0xAA, 0xAA}, {0x55, 0x55, 0x55},
+    {0xFF, 0x55, 0x55}, {0x55, 0xFF, 0x55}, {0xFF, 0xFF, 0x55},
+    {0x55, 0x55, 0xFF}, {0xFF, 0x55, 0xFF}, {0x55, 0xFF, 0xFF},
+    {0xFF, 0xFF, 0xFF},
+};
+
+static void fbcon_set_colors(uint8_t fg, uint8_t bg) {
+    irqflags_t flags;
+
+    if (!fb_ready) return;
+    flags = spin_lock_irqsave(&fb_lock);
+    fb_fg = compose(fb_palette[fg & 15u][0], fb_palette[fg & 15u][1],
+                    fb_palette[fg & 15u][2]);
+    fb_bg = compose(fb_palette[bg & 15u][0], fb_palette[bg & 15u][1],
+                    fb_palette[bg & 15u][2]);
+    spin_unlock_irqrestore(&fb_lock, flags);
+}
+
 /* --- pixels ------------------------------------------------------------ */
 
 /* One colour over an axis-aligned rectangle. The bounds are clamped once and
@@ -388,6 +413,7 @@ const display_ops_t fbcon_display = {
     fbcon_cursor,
     fbcon_cursor_up,
     fbcon_cursor_col,
+    fbcon_set_colors,
 };
 
 /* --- queries ----------------------------------------------------------- */

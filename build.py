@@ -183,34 +183,40 @@ ROOTFS_EXPECTED = ["ROOTFS-MOUNT-OK",   # the kernel chose the FAT12 volume
                    "HakuKernel",        # /proc/version was read
                    "ROOTFS-DONE"]
 
-# The 64-bit shell has no symlinks, so busybox's `--install -s /bin` cannot
-# populate a PATH directory. PATH=/disk names the multiplexer itself: the
-# shell finds BUSYBOX through PATH and argv[0] selects the applet. That still
-# exercises a real PATH lookup, and it keeps the 1.44 MB FAT12 volume from
-# holding a hundred copies of a 1 MB binary.
-X64_SHELL_SETUP = "export PATH=/disk; "
+# The 64-bit root now supports symlinks on its RAM root, so the shell seeds
+# the same applet layout as the 32-bit image: the initramfs carries
+# /bin/busybox -> /disk/BUSYBOX, and `--install -s /bin` fills /bin with one
+# relative link per applet ("ls" -> "busybox"), which resolves through
+# /bin/busybox onto the FAT volume. PATH=/bin:/disk then lets a bare command
+# name work exactly like the multiplexer form, and `exec sh` proves the shell
+# itself is reachable through /bin. The 1.44 MB FAT12 volume still holds
+# only one copy of the 1 MB binary.
+X64_SHELL_SETUP = (
+    "/disk/busybox --install -s /bin; export PATH=/bin:/disk; ")
 X64_SHELL_INTERACTIVE_SCRIPT = (
     'sh -c "' + X64_SHELL_SETUP +
-    'echo Haku x86-64 shell: busybox ash, type help or exit; exec busybox sh"')
+    'echo Haku x86-64 shell: busybox ash, type help or exit; exec sh"')
 X64_SHELL_CHECK_SCRIPT = (
     'sh -c "' + X64_SHELL_SETUP +
     'echo X64-SHELL-OK; '
-    # A bare lowercase `busybox` is found through PATH and its argv[0]
-    # selects the applet; uppercase would be a different applet name.
-    'busybox echo X64-PATH-OK; '
-    'busybox cat /HELLO.TXT; '
-    'busybox ls /; '
-    'busybox ps; echo X64-PS-RAN; '
-    "busybox sh -i -c 'echo X64-SHELL-JOBCTL-OK; "
-    "echo X64-PIPE-OUT | busybox cat; "
+    # Bare applet names below are resolved through PATH=/bin (symlinks that
+    # point at "busybox" relative to /bin, on to /disk/BUSYBOX).
+    'echo X64-PATH-OK; echo X64-UNAME:$(uname -n); '
+    # No nested double quotes: the boot command parser does not nest them,
+    # and `ls /bin` here is one applet name per line (no spaces to protect).
+    'test $(ls /bin | wc -l) -gt 100 && echo X64-APPS-OK; '
+    'cat /HELLO.TXT; '
+    'ls /; '
+    'ps; echo X64-PS-RAN; '
+    "sh -i -c 'echo X64-SHELL-JOBCTL-OK; "
+    "echo X64-PIPE-OUT | cat; "
     "echo X64-PIPE-DONE'; "
-    'echo X64-SHELL-DONE; exec busybox sh"')
+    'echo X64-SHELL-DONE; exec sh"')
 X64_SHELL_EXPECTED = ["HAKU64-INIT-OK", "X64-SHELL-OK", "X64-PATH-OK",
+                      "X64-UNAME:haku64", "X64-APPS-OK",
                       "HAKU64-FILE-OK", "X64-PS-RAN",
                       "X64-SHELL-JOBCTL-OK", "X64-PIPE-OUT",
                       "X64-PIPE-DONE", "X64-SHELL-DONE"]
-
-
 def log(msg):
     print(msg, flush=True)
 
@@ -690,8 +696,12 @@ def build_x64_fs(py, image, exec_elf, module_image, romfs_image, init_elf,
 
     # cpio "newc" archive. Directories first so the entries below resolve
     # without an intermediate mkdir; the kernel creates parents anyway.
+    # /bin/busybox -> /disk/BUSYBOX is the anchor the applet links created by
+    # `busybox --install -s /bin` point at ("ls" -> "busybox"); seeding it in
+    # the archive also exercises the CPIO symlink entry at boot.
     run([py, os.path.join(ROOT, "tools", "mkcpio.py"), archive,
-         "--dir=tmp", "--dir=dev", "--dir=disk",
+         "--dir=tmp", "--dir=dev", "--dir=disk", "--dir=bin",
+         "--link=bin/busybox=/disk/BUSYBOX",
          f"HELLO.TXT={hello_path}", f"PATTERN.BIN={pattern_path}",
          f"INIT.ELF={init_elf}", f"AP64.ELF={ap64_elf}",
          f"X64MOD.HKM={module_image}", f"ROMFS.HKM={romfs_image}",
@@ -881,7 +891,8 @@ def build_x64(py, memory_mb, smp_cpus, mode, busybox64_path=None,
                 "HAKU64-SYSCALL-OK", "HAKU64-ELF-OK", "HAKU64-ELF-RUN-OK",
                 "HAKU64-ELF-REJECT-OK", "HAKU64-ABI-OK", "HAKU64-NX-OK",
                 "HAKU64-RTC-OK", "HAKU64-SYSCALL64-OK", "HAKU64-FS-OK",
-                "HAKU64-VFS-OK", "HAKU64-INITRAMFS-OK", "HAKU64-DEVFS-OK",
+                "HAKU64-VFS-OK", "HAKU64-SYMLINK-OK", "HAKU64-ANSI-OK",
+                "HAKU64-INITRAMFS-OK", "HAKU64-DEVFS-OK",
                 "HAKU64-PROCFS-OK",
                 "HAKU64-USER-DEV-OK", "HAKU64-USER-INITRAMFS-OK",
                 "HAKU64-USER-PROCFS-OK",
@@ -969,8 +980,21 @@ def build_x64(py, memory_mb, smp_cpus, mode, busybox64_path=None,
         # few hundred pixels of it can only come from the font.
         if not os.path.exists(ppm):
             missing.append("framebuffer active but no screendump captured")
-        elif not ppm_count_color(ppm, (0xD0, 0xD0, 0xD0), 200):
+        elif not (ppm_count_color(ppm, (0xD0, 0xD0, 0xD0), 200) or
+                  ppm_count_color(ppm, (0xAA, 0xAA, 0xAA), 200)):
+            # 0xD0D0D0 is the boot foreground; after an SGR reset the
+            # foreground is palette index 7, 0xAAAAAA.
             missing.append("no console text in the screendump")
+        # The ANSI self-test paints the palette as background swatches just
+        # before HAKU64-SELFTEST-OK: each colour is four whole cells, so a
+        # few hundred exact pixels can only be the standard palette.
+        if os.path.exists(ppm):
+            for rgb, label in (((0xAA, 0x00, 0x00), "red"),
+                               ((0x00, 0xAA, 0x00), "green"),
+                               ((0x00, 0x00, 0xAA), "blue"),
+                               ((0xFF, 0x55, 0x55), "bright red")):
+                if not ppm_count_color(ppm, rgb, 200):
+                    missing.append(f"no ANSI {label} swatch in the screendump")
     elif "HAKU64-FB-SKIP" not in content:
         missing.append("no framebuffer status line in the serial log")
     if missing or not reached:
@@ -1498,6 +1522,7 @@ def main():
             "KBD-OK",        # PS/2 keyboard IRQ1 handler installed
             "TERMINAL-OK",   # terminal/display abstraction selected a backend
             "TERMINAL-CSI-OK", # ESC[6n consumed and answered on stdin
+            "ANSI-OK",         # SGR sequences set the 16-colour palette
             "NET-LOOPBACK-OK", # ICMP echo, UDP and TCP over the loopback stack
             "NET-CONFIG-OK",  # /etc/network static addressing applied to eth0
             "NET-VIRTIO-OK",  # ARP and ICMP over a real PCI virtio NIC
@@ -1533,7 +1558,10 @@ def main():
         if "FB-OK" in content:
             if not os.path.exists(ppm):
                 missing.append("framebuffer active but no screendump captured")
-            elif not ppm_count_color(ppm, (0xD0, 0xD0, 0xD0), 200):
+            elif not (ppm_count_color(ppm, (0xD0, 0xD0, 0xD0), 200) or
+                      ppm_count_color(ppm, (0xAA, 0xAA, 0xAA), 200)):
+                # After the SGR self-test's reset the foreground is
+                # palette index 7 (0xAAAAAA) rather than the boot 0xD0D0D0.
                 missing.append("no console text in the screendump")
         elif "FB-SKIP" not in content:
             missing.append("no framebuffer status line in the serial log")

@@ -28,6 +28,78 @@ static wait_queue_t input_waiters = WAIT_QUEUE_INIT;
  * keeps the prompt clean and gives the editor its cursor position. */
 static uint8_t escape_state; /* 0 text, 1 ESC, 2 ESC[, 3 ESC[6, 4 params */
 
+/* SGR colour state ('m'). Palette indices 0..15 in ANSI order; bold
+ * brightens the foreground, reverse swaps the two. The state is applied to
+ * the display backend as the sequence is consumed, so text after the
+ * sequence is already coloured. Extended forms (38;5;n, 38;2;r;g;b) are not
+ * recognised: their parameters fall through the branches below unused,
+ * which degrades a 256-colour sequence to a no-op rather than garbage. */
+static uint8_t sgr_fg = 7u;
+static uint8_t sgr_bg = 0u;
+static int sgr_bold;
+static int sgr_reverse;
+static uint32_t csi_param;
+static int csi_seen; /* a digit has been read for the current parameter */
+static int csi_any;  /* any parameter has been read in this sequence */
+
+static void sgr_apply(void) {
+    uint8_t fg = sgr_fg;
+    uint8_t bg = sgr_bg;
+
+    if (sgr_bold && fg < 8u) fg = (uint8_t)(fg + 8u);
+    if (sgr_reverse) {
+        uint8_t swap = fg;
+        fg = bg;
+        bg = swap;
+    }
+    display_set_colors(fg, bg);
+}
+
+static void sgr_parameter(uint32_t p) {
+    if (p == 0u) {
+        sgr_fg = 7u;
+        sgr_bg = 0u;
+        sgr_bold = 0;
+        sgr_reverse = 0;
+    } else if (p == 1u) {
+        sgr_bold = 1;
+    } else if (p == 7u) {
+        sgr_reverse = 1;
+    } else if (p == 22u) {
+        sgr_bold = 0;
+    } else if (p == 27u) {
+        sgr_reverse = 0;
+    } else if (p >= 30u && p <= 37u) {
+        sgr_fg = (uint8_t)(p - 30u);
+    } else if (p == 39u) {
+        sgr_fg = 7u;
+    } else if (p >= 40u && p <= 47u) {
+        sgr_bg = (uint8_t)(p - 40u);
+    } else if (p == 49u) {
+        sgr_bg = 0u;
+    } else if (p >= 90u && p <= 97u) {
+        sgr_fg = (uint8_t)(p - 90u + 8u);
+    } else if (p >= 100u && p <= 107u) {
+        sgr_bg = (uint8_t)(p - 100u + 8u);
+    }
+    sgr_apply();
+}
+
+/* One ';'-separated parameter is complete. An empty field (`ESC[;m`,
+ * `ESC[1;;31m`) is a 0, exactly as ECMA-48 reads it. */
+static void sgr_parameter_done(void) {
+    sgr_parameter(csi_seen ? csi_param : 0u);
+    csi_param = 0;
+    csi_seen = 0;
+    csi_any = 1;
+}
+
+static void csi_reset(void) {
+    csi_param = 0;
+    csi_seen = 0;
+    csi_any = 0;
+}
+
 static void emit_raw(char c) {
     display_putc(c);
     if (c == '\n') serial_putc_locked('\r'); /* serial is CRLF */
@@ -81,6 +153,7 @@ static void emit_console_byte(char c) {
     case 1:
         if (c == '[') {
             escape_state = 2;
+            csi_reset();
             return;
         }
         escape_state = 0;
@@ -92,6 +165,23 @@ static void emit_console_byte(char c) {
             escape_state = 3;
             return;
         }
+        if (c >= '0' && c <= '9') {
+            csi_param = (uint32_t)(c - '0');
+            csi_seen = 1;
+            csi_any = 1;
+            escape_state = 4;
+            return;
+        }
+        if (c == ';') {
+            csi_any = 1;
+            escape_state = 4;
+            return;
+        }
+        if (c == 'm') { /* ESC[m is a bare reset */
+            sgr_parameter(0);
+            escape_state = 0;
+            return;
+        }
         escape_state = is_csi_final(c) ? 0u : 4u;
         return;
     case 3:
@@ -100,10 +190,35 @@ static void emit_console_byte(char c) {
             queue_cursor_report();
             return;
         }
-        escape_state = is_csi_final(c) ? 0u : 4u;
+        /* Not the report: the '6' was the first digit of a parameter
+         * (ESC[6... is never an SGR, but keep consuming it as one). */
+        csi_param = 6u;
+        csi_seen = 1;
+        csi_any = 1;
+        escape_state = 4;
+        emit_console_byte(c);
         return;
     default:
-        if (is_csi_final(c)) escape_state = 0;
+        if (c >= '0' && c <= '9') {
+            if (csi_param < 100000u)
+                csi_param = csi_param * 10u + (uint32_t)(c - '0');
+            csi_seen = 1;
+            return;
+        }
+        if (c == ';') {
+            sgr_parameter_done();
+            return;
+        }
+        if (is_csi_final(c)) {
+            if (c == 'm') {
+                if (csi_any || csi_seen)
+                    sgr_parameter_done();
+                else
+                    sgr_parameter(0);
+            }
+            csi_reset();
+            escape_state = 0;
+        }
         return;
     }
 }
@@ -181,6 +296,32 @@ int terminal_self_test(void) {
         reply[used++] = (char)c;
     reply[used] = '\0';
     return cursor_report_ok(reply, used);
+}
+
+/* Colour self-test: drive real SGR sequences through the parser and check
+ * the palette state each one leaves behind, then paint one swatch row (the
+ * eight background colours) so a human at the console can see the palette.
+ * Always leaves the console reset (fg 7 on bg 0). */
+int terminal_ansi_self_test(void) {
+    char swatch[] = "\x1b[40m    ";
+    int ok = 1;
+    int i;
+
+    terminal_write("\x1b[1;32m"); /* bold green foreground */
+    if (sgr_fg != 2u || !sgr_bold || sgr_bg != 0u) ok = 0;
+    terminal_write("\x1b[44m"); /* blue background */
+    if (sgr_bg != 4u) ok = 0;
+    terminal_write("\x1b[39m"); /* default foreground, bold still on */
+    if (sgr_fg != 7u) ok = 0;
+    terminal_write("\x1b[0m"); /* full reset */
+    if (sgr_fg != 7u || sgr_bg != 0u || sgr_bold || sgr_reverse) ok = 0;
+
+    for (i = 0; i < 8; i++) {
+        swatch[3] = (char)('0' + i);
+        terminal_write(swatch);
+    }
+    terminal_write("\x1b[0m\n");
+    return ok;
 }
 
 int32_t terminal_write_bytes(const void *buffer, uint32_t count,

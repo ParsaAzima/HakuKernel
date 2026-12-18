@@ -952,6 +952,47 @@ static int test_vfs64(void) {
     if (fs64_read(note, 0, buffer, 4) != 4 ||
         memcmp(buffer, junk, 4) != 0) return 0;
     fs64_release(note);
+
+    /* Symlinks on the RAM root: lstat sees the link itself (S_IFLNK-sized
+     * target), stat/open follow it, readlink returns the stored target, a
+     * relative target resolves against the link's directory, and a target
+     * on another mount (/disk) crosses the mount table. */
+    if (fs64_symlink("vfs-note.txt", "/vfs-link") != 0) return 0;
+    if (fs64_lstat_path("/vfs-link", &size, &ino, &kind) != 0 ||
+        kind != FS64_KIND_LINK || size != 12)
+        return 0;
+    if (fs64_stat_path("/vfs-link", &size, &ino, &kind) != 0 ||
+        kind != FS64_KIND_FILE || size != sizeof(junk) - 1)
+        return 0;
+    {
+        char target[FS64_NAME_MAX];
+        u32 length = 0;
+
+        if (fs64_readlink("/vfs-link", target, sizeof(target), &length) != 0 ||
+            length != 12 || memcmp(target, "vfs-note.txt", 12) != 0)
+            return 0;
+    }
+    fd = fs64_open_fd(0, "/vfs-link", K64_O_RDONLY, &error);
+    if (fd < 0) return 0;
+    if (fs64_fd_file(0, fd) < 0 ||
+        fs64_read(fs64_fd_file(0, fd), 0, buffer, 4) != 4 ||
+        memcmp(buffer, junk, 4) != 0) {
+        fs64_fd_close(0, fd);
+        return 0;
+    }
+    fs64_fd_close(0, fd);
+
+    if (fs64_symlink("/disk/HELLO.TXT", "/vfs-abs") != 0) return 0;
+    if (fs64_stat_path("/vfs-abs", &size, &ino, &kind) != 0 ||
+        kind != FS64_KIND_FILE || size != 16)
+        return 0;
+    /* A link that points at itself must be refused, not followed forever. */
+    if (fs64_symlink("vfs-loop", "/vfs-loop") != 0) return 0;
+    if (fs64_stat_path("/vfs-loop", &size, &ino, &kind) != -HAKU_ELOOP)
+        return 0;
+    if (fs64_unlink("/vfs-link") != 0 || fs64_unlink("/vfs-abs") != 0 ||
+        fs64_unlink("/vfs-loop") != 0)
+        return 0;
     if (fs64_unlink("/vfs-note.txt") != 0) return 0;
     if (fs64_lookup("/vfs-note.txt") >= 0) return 0;
     return 1;
@@ -1682,7 +1723,10 @@ static int test_elf64(void) {
 static void shell_boot64(void) {
     static const char cmd_path[] = "/disk/INIT.CMD";
     static const char image_path[] = "/disk/BUSYBOX";
-    static const char *envp[] = {"PATH=/disk", "HOME=/", "TERM=linux"};
+    /* /bin holds the busybox applet links (--install -s /bin creates one per
+     * applet, and /bin/busybox itself is seeded by the initramfs), so a bare
+     * command name is found through PATH exactly like on the 32-bit shell. */
+    static const char *envp[] = {"PATH=/bin:/disk", "HOME=/", "TERM=linux"};
     char line[512];
     const char *argv[8];
     u32 argc = 0;
@@ -1863,6 +1907,7 @@ void kernel64_main(void) {
     k64_puts(" procfs=1 devfs devices=");
     k64_dec(VFS64_DEV_COUNT);
     k64_puts("\r\n");
+    k64_puts("HAKU64-SYMLINK-OK: relative absolute eloop lstat readlink open\r\n");
     k64_puts("HAKU64-DEVFS-OK: null zero console\r\n");
 
     if (!test_procfs()) k64_fail("procfs self-test");
@@ -2003,6 +2048,12 @@ void kernel64_main(void) {
         k64_fail("module filesystem unload self-test");
     if (!test_disk_note()) k64_fail("FAT12 disk write self-test");
     if (!test_module()) k64_fail("x86-64 module loader self-test");
+    /* Last on purpose: the palette swatches it paints are what the headless
+     * screendump checks for the 16 standard colours, and they must still be
+     * on screen when the dump is taken after the key tests. */
+    if (!console64_ansi_self_test())
+        k64_fail("ANSI colour self-test");
+    k64_puts("HAKU64-ANSI-OK: 16-colour SGR palette\r\n");
 
     k64_puts("HAKU64-SELFTEST-OK: physmap, frames, 4 KiB mapping, heap, "
              "FAT12 disk, exceptions, timer, RTC, spaces, tasks, ring 3, "

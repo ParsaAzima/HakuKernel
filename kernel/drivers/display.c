@@ -48,3 +48,7 @@ void display_cursor_up(uint32_t rows) {
 void display_cursor_col(uint32_t col) {
     if (active && active->cursor_col) active->cursor_col(col);
 }
+
+void display_set_colors(uint8_t fg, uint8_t bg) {
+    if (active && active->set_colors) active->set_colors(fg, bg);
+}

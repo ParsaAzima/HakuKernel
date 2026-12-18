@@ -190,11 +190,15 @@ ported table: `stat`/`fstat`/`statx`, `chdir`/`getcwd` with a relative open,
 `clock_getres`, `prctl` names, two different `getrandom` words,
 `brk`+`mprotect`, `poll`/`select`, `sched_yield` and `dup3`/`fcntl`). The boot
 log also carries `HAKU64-DISK-OK`, `HAKU64-VFS-OK` (four boot mounts),
+`HAKU64-SYMLINK-OK` (RAM-root links: relative and absolute targets, `lstat`
+vs `stat`, `readlink`, open-through-link, and the `-ELOOP` hop bound),
+`HAKU64-ANSI-OK` (SGR sequences drive the standard 16-colour palette; the
+headless screendump must also contain the palette swatch pixels),
 `HAKU64-INITRAMFS-OK` (the kernel reads `/disk/INITRD`, unpacks the cpio
-archive into the RAM root, and reports the entry, file and byte counts while
-`/disk` stays the FAT12 volume), `HAKU64-DEVFS-OK` (devfs at `/dev` with the
-three built-ins) and `HAKU64-PROCFS-OK` (generated `meminfo`, `uptime` and
-`self/cmdline`, none of them writable). It also loads `X64MOD.HKM` from the RAM
+archive into the RAM root, and reports the entry, file, link and byte counts
+while `/disk` stays the FAT12 volume), `HAKU64-DEVFS-OK` (devfs at `/dev`
+with the three built-ins) and `HAKU64-PROCFS-OK` (generated `meminfo`,
+`uptime` and `self/cmdline`, none of them writable). It also loads `X64MOD.HKM` from the RAM
 root: the module logs, reads ticks, uses the heap and registers `/dev/hello`
 (`HAKU64-MODULE-OK`, `HAKU64-MODULE-LIB-OK`, `HAKU64-MODULE-LOAD-OK`,
 `HAKU64-MODULE-DEV-OK`, `HAKU64-MODULE-UNLOAD-OK`), while a duplicate load, a
@@ -279,11 +283,15 @@ busybox is seeded on the x64 FAT12 volume as `BUSYBOX`, together with a
 one-line `INIT.CMD` holding PID 1's command line. The kernel reads that file
 before its headless self-tests, loads busybox as a normal ring-3 task and
 hands it the console (`HAKU64-INIT-OK`); there is no keyboard injection in
-this mode. The 64-bit RAM filesystem has no symlinks, so the setup uses
-`PATH=/disk` and invokes the multiplexer by its lowercase applet name
-(`busybox <applet>`) instead of `--install -s /bin`. `shell --check` asserts
-`HAKU64-INIT-OK`, the prompt, a PATH lookup, `cat /HELLO.TXT`, `ls /`, `ps`,
-a `sh -i` job-control marker and a forked pipeline, then prints
+this mode. The 64-bit RAM root now supports symlinks, so the setup matches
+the 32-bit image: the initramfs seeds `/bin/busybox -> /disk/BUSYBOX`, the
+boot command runs `busybox --install -s /bin` (one relative link per applet,
+resolved through `/bin/busybox` onto the FAT volume) and exports
+`PATH=/bin:/disk`, so a bare `ls`, `cat`, `uname` or `sh` works exactly like
+the multiplexer form. `shell --check` asserts `HAKU64-INIT-OK`, the prompt,
+a PATH lookup, bare `uname` and `cat /HELLO.TXT`, `ls /`, `ps`, a
+well-formed applet count (`ls /bin | wc -l` over 100, through `$(...)`), a
+`sh -i` job-control marker and a forked pipeline, then prints
 `X64 SHELL CHECK PASSED`. Without `--check` the same command opens the QEMU
 window with the shell on the framebuffer and the PS/2 keyboard, and returns
 when the window is closed; `--cmd=TEXT` replaces the boot command line, and

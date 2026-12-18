@@ -66,8 +66,16 @@ backend (`display_cursor`) and pushes `ESC[<row>;<col>R` into the terminal
 input ring, so the editor sees the reply the way it would see typed bytes. The
 prompt then renders as `$ ` instead of `$ [6n`. Both backends also implement
 `\b` (move the cursor left) and `\r` (return to column 1), which is what the
-line editor uses to erase and repaint. Other CSI sequences are ignored rather
-than executed: there is no cursor addressing, colour, or scrolling region.
+line editor uses to erase and repaint. SGR colour sequences (`ESC[...m`)
+are executed: the parser tracks palette indices 0..15 (30-37/90-97
+foreground, 40-47/100-107 background, 39/49 defaults, 0 reset, 1 bold
+brightens the foreground, 7 reverse, 22/27 undo) and applies them through
+the backend's optional `set_colors` op, so `ls`, `grep --color` and friends
+print in colour. Other CSI sequences are ignored rather than executed:
+there is no cursor addressing or scrolling region. The framebuffer backend
+maps indices through the standard Linux VGA palette; the VGA text backend
+maps them onto its attribute byte (red/blue bits swapped, bright
+backgrounds dropped because that bit is blink in text mode).
 
 ## The 64-bit console
 
@@ -79,7 +87,11 @@ and `tty64.c` is the canonical line discipline on top of that queue.
 COM1 first and the display second, once `console64_init` has selected a
 backend: a fault on the screen side must not cost the headless check its log.
 Before that the boot path only writes serial, because the display is still
-whatever firmware left behind. `console64_init` runs right after
+whatever firmware left behind. Program output (`console64_user_putc`) keeps
+the serial side byte-exact but feeds the display through an escape filter
+that consumes CSI/OSC sequences and applies SGR colours exactly like the
+32-bit parser, so busybox colours reach the screen on this port too.
+`console64_init` runs right after
 `heap64_init` -- the framebuffer needs page tables and a frame allocator --
 and reports `HAKU64-FB-OK` with the grid and font, or `HAKU64-FB-SKIP` when the
 VBE handover is missing and VGA text stays active.

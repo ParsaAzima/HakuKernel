@@ -335,9 +335,26 @@ with the 32-bit image available as a fallback.
   of the busybox multiplexer, `cat /HELLO.TXT`, `ls /`, `ps`, a forked
   foreground pipeline and job control are all asserted from the serial log.
   `run` starts the same shell on the framebuffer console with the PS/2
-  keyboard; the i386 suite stays green. The 64-bit image has no symlinks, so
-  `PATH=/disk` and the lowercase `busybox` applet name replace the i386
-  `--install -s /bin` setup.
+  keyboard; the i386 suite stays green.
+- [x] Give the 64-bit image the same busybox layout as the 32-bit one:
+  symlinks on the RAM root (`fs64_resolve_links`, eight hops, cross-mount
+  absolute targets; `symlink`/`readlink` 88/89, `symlinkat`/`readlinkat`,
+  `S_IFLNK` from `lstat`, cpio link entries), `/bin/busybox -> /disk/BUSYBOX`
+  seeded by the initramfs and `busybox --install -s /bin` at boot, so every
+  applet is a bare command through `PATH=/bin:/disk` (`HAKU64-SYMLINK-OK`,
+  `X64-APPS-OK`). Two kernel fixes came with it: regular files report
+  `0755` so a shell can exec a `$PATH` candidate, and the syscall layer's
+  user-address check now includes the legacy `0x400000` window static
+  busybox links at (its stdio buffers live in `.bss` there; without this
+  every stdio applet printed nothing). `vfork` (58) is a COW fork and
+  descriptors close at exit, which is what ash command substitution needs.
+- [x] Standard 16-colour ANSI console on both ports: SGR (`30-37`, `90-97`,
+  `40-47`, `100-107`, `0/1/7/22/27/39/49`) parsed by `console64.c` (x64) and
+  `terminal.c` (i386) and applied through a new optional `set_colors`
+  display op; the framebuffer backend maps indices through the classic
+  Linux VGA palette and the VGA text backend through its attribute byte.
+  Asserted by `HAKU64-ANSI-OK`/`ANSI-OK` plus palette-colour pixels in the
+  headless screendump.
 
 **Acceptance.** `X64 SHELL CHECK PASSED`, `HAKU64-INIT-OK` and
 `X64 PROBE CHECK PASSED`; `run` starts a usable interactive shell without

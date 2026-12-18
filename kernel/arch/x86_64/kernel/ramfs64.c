@@ -2,8 +2,14 @@
  *
  * Nodes are a flat, never-moved table; directories are first-child/next-
  * sibling lists. A component lookup is a linear scan of one directory, which
- * is the right choice for an initramfs: the archive creates at most 128
- * entries, and a hash table would cost more code than the scan costs cycles.
+ * is the right choice for this filesystem: `busybox --install -s /bin` adds
+ * one entry per applet (about 300), and a hash table would cost more code
+ * than the scan costs cycles.
+ *
+ * The table itself is allocated from the heap in ramfs64_init() rather than
+ * placed in .bss: at 640 nodes it is ~250 KiB, which would push the kernel
+ * image past the 960-sector load limit stage2 enforces. Heap memory is
+ * mapped and available before fs64_init() runs, and the pointer never moves.
  *
  * File pages are frames from the frame allocator and are handed to fs64.c's
  * page cache, so one physical page is both the cached page and the file page.
@@ -15,18 +21,19 @@
 
 typedef struct {
     u32 used;
-    u32 kind;                      /* FS64_KIND_FILE or FS64_KIND_DIR */
+    u32 kind;                      /* FS64_KIND_FILE/DIR/LINK */
     u32 ino;
     u32 unlinked;                  /* detached, waiting for the last close */
     u32 parent;                    /* RAMFS64_NONE for the root */
     u32 child;                     /* first child, RAMFS64_NONE if none */
     u32 next;                      /* next sibling, RAMFS64_NONE at the end */
     char name[RAMFS64_NAME_MAX + 1];
+    char link[RAMFS64_LINK_MAX + 1]; /* symlink target, empty otherwise */
     u64 size;
     u64 frame[RAMFS64_PAGE_MAX];   /* 0 means "not allocated" */
 } ramfs64_node_t;
 
-static ramfs64_node_t nodes[RAMFS64_MAX_NODES];
+static ramfs64_node_t *nodes;
 static u32 next_ino = RAMFS64_INO_BASE + 1u;
 
 static char ascii_lower(char c) {
@@ -207,7 +214,12 @@ static int is_descendant(u32 candidate, u32 ancestor) {
 }
 
 int ramfs64_init(void) {
-    memset(nodes, 0, sizeof(nodes));
+    if (!nodes) {
+        nodes = (ramfs64_node_t *)kmalloc64(
+            sizeof(ramfs64_node_t) * RAMFS64_MAX_NODES);
+        if (!nodes) return 0;
+    }
+    memset(nodes, 0, sizeof(ramfs64_node_t) * RAMFS64_MAX_NODES);
     nodes[0].used = 1;
     nodes[0].kind = FS64_KIND_DIR;
     nodes[0].ino = RAMFS64_INO_BASE;
@@ -254,6 +266,45 @@ int ramfs64_create(const char *path, int directory, u32 *node) {
 
 int ramfs64_create_dir(const char *path) {
     return create_node(path, FS64_KIND_DIR, 0);
+}
+
+/* Store a link target on a fresh node. The target is a path, so it is kept
+ * verbatim: relative targets are resolved against the directory containing
+ * the link by fs64_resolve_links(), not here. */
+int ramfs64_symlink(const char *target, const char *path) {
+    char name[RAMFS64_NAME_MAX + 1];
+    u32 parent, index, length;
+    int result;
+
+    if (!target || !*target) return -(int)HAKU_EINVAL;
+    length = text_length(target);
+    if (length > RAMFS64_LINK_MAX) return -(int)HAKU_ENAMETOOLONG;
+    result = split_path(path, &parent, name);
+    if (result < 0) return result;
+    if (nodes[parent].kind != FS64_KIND_DIR) return -(int)HAKU_ENOTDIR;
+    if (child_find(parent, name) != RAMFS64_NONE) return -(int)HAKU_EEXIST;
+    index = node_alloc(parent, name, FS64_KIND_LINK);
+    if (index == RAMFS64_NONE) return -(int)HAKU_ENOSPC;
+    for (u32 i = 0; i <= length; i++) nodes[index].link[i] = target[i];
+    nodes[index].size = length;
+    return 0;
+}
+
+int ramfs64_readlink(const char *path, char *buffer, u32 size,
+                     u32 *out_length) {
+    u32 index, length, copied;
+    int kind, result;
+
+    if (!buffer) return -(int)HAKU_EINVAL;
+    if (out_length) *out_length = 0;
+    result = walk(path, &index, &kind, 0, 0);
+    if (result < 0) return result;
+    if (kind != FS64_KIND_LINK) return -(int)HAKU_EINVAL;
+    length = text_length(nodes[index].link);
+    copied = length < size ? length : size;
+    if (copied) memcpy(buffer, nodes[index].link, copied);
+    if (out_length) *out_length = copied;
+    return 0;
 }
 
 int ramfs64_unlink(const char *path, u32 *node) {

@@ -19,10 +19,18 @@
 
 #include "haku64.h"
 
-#define RAMFS64_MAX_NODES 128u
+/* The boot archive is small, but `busybox --install -s /bin` creates one
+ * symlink per applet, so the table has to hold the ~310 links a real
+ * busybox exposes plus the initramfs itself. 640 leaves headroom; the
+ * table is allocated once from the heap (ramfs64_init) and never copied,
+ * keeping ~250 KiB out of the kernel image the boot loader must load. */
+#define RAMFS64_MAX_NODES 640u
 /* FS64_NAME_MAX is the size of a directory-entry buffer including the NUL;
  * a stored component is one byte shorter. */
 #define RAMFS64_NAME_MAX  (FS64_NAME_MAX - 1u)
+/* A symlink target is a path, not a name: "/disk/BUSYBOX" is typical, and
+ * a relative "busybox" is what --install writes. */
+#define RAMFS64_LINK_MAX  (K64_FS_PATH_MAX - 1u)
 #define RAMFS64_PAGE_MAX  FS64_PAGE_MAX
 #define RAMFS64_NONE      0xFFFFFFFFu
 
@@ -43,6 +51,14 @@ int ramfs64_stat_node(u32 node, u64 *size, u32 *ino, int *kind);
  * Returns 0 and the new node, -EEXIST when the name is taken. */
 int ramfs64_create(const char *path, int directory, u32 *node);
 int ramfs64_create_dir(const char *path);
+
+/* Create a symlink whose target is stored on the node. A link is a file to
+ * everything that does not ask for FS64_KIND_LINK. */
+int ramfs64_symlink(const char *target, const char *path);
+/* Copy the target of the link at `path` into `buffer`, truncated to `size`.
+ * `out_length` is the number of bytes copied. Returns 0 or a negative errno
+ * (-EINVAL when the path is not a symlink). */
+int ramfs64_readlink(const char *path, char *buffer, u32 size, u32 *out_length);
 
 /* Detach a file from its directory. The node stays allocated and reports the
  * detached node to the caller, which frees it with ramfs64_release() once no

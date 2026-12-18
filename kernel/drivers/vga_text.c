@@ -60,6 +60,23 @@ static void vga_putc(char c) {
     spin_unlock_irqrestore(&vga_lock, flags);
 }
 
+/* ANSI palette order (black, red, green, yellow, blue, magenta, cyan,
+ * white) differs from the VGA attribute order (black, blue, green, cyan,
+ * red, magenta, brown, light grey): the red and blue bits swap places. The
+ * background bright bit is dropped, because in text mode it is the blink
+ * bit, not brightness. */
+static uint8_t ansi_to_vga(uint8_t index) {
+    return (uint8_t)(((index & 1u) << 2) | (index & 2u) |
+                     ((index & 4u) >> 2) | (index & 8u));
+}
+
+static void vga_set_colors(uint8_t fg, uint8_t bg) {
+    irqflags_t flags = spin_lock_irqsave(&vga_lock);
+    vga_color = (uint8_t)(ansi_to_vga(fg & 15u) |
+                          (ansi_to_vga(bg & 7u) << 4));
+    spin_unlock_irqrestore(&vga_lock, flags);
+}
+
 /* 1-based text cursor, used to answer a terminal cursor-position report. */
 static void vga_cursor(uint32_t *row, uint32_t *col) {
     irqflags_t flags = spin_lock_irqsave(&vga_lock);
@@ -89,4 +106,5 @@ const display_ops_t vga_text_display = {
     vga_cursor,
     vga_cursor_up,
     vga_cursor_col,
+    vga_set_colors,
 };

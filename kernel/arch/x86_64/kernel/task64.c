@@ -669,7 +669,7 @@ static void console_hangup(int leader) {
  *
  * Three things have to happen atomically when a task stops: its state becomes
  * DONE, its exit status (or fatal signal) is recorded, and its
- * CLONE_CHILD_CLEARTID word — the one a joiner futex-waits on — is published
+ * CLONE_CHILD_CLEARTID word â€” the one a joiner futex-waits on â€” is published
  * for clearing. The state change and the signal word are one transaction
  * under sched_lock; the user write itself is not, because breaking a
  * copy-on-write page allocates and the page allocator must not be called
@@ -707,7 +707,7 @@ static int store_user_byte(u64 space, u64 address, u8 value) {
     u64 phys;
     int writable, user;
 
-    if (!space || address < K64_USER_BASE || address >= K64_USER_END)
+    if (!space || !K64_USER_ADDRESS(address))
         return 0;
     if (!paging64_write_prepare(space, address)) return 0;
     if (!paging64_query_space(space, address, &phys, &writable, &user))
@@ -729,7 +729,7 @@ static int copy_user_out(u64 space, u64 address, void *destination, u32 size) {
         int writable, user;
         u32 chunk;
 
-        if (!space || address < K64_USER_BASE || address >= K64_USER_END)
+        if (!space || !K64_USER_ADDRESS(address))
             return 0;
         if (!paging64_query_space(space, address, &phys, &writable, &user))
             return 0;
@@ -754,7 +754,7 @@ static int copy_user_in(u64 space, u64 address, const void *source,
         int writable, user;
         u32 chunk;
 
-        if (!space || address < K64_USER_BASE || address >= K64_USER_END)
+        if (!space || !K64_USER_ADDRESS(address))
             return 0;
         if (!paging64_write_prepare(space, address)) return 0;
         if (!paging64_query_space(space, address, &phys, &writable, &user))
@@ -851,6 +851,11 @@ regs64_t *sched64_exit(regs64_t *frame) {
     word = finish_locked(me, 0, frame->rdi);
     spin64_unlock(&sched_lock, flags);
 
+    /* Descriptors close when the process ends, not when it is reaped: a
+     * parent reading a child's pipe to EOF (ash command substitution) waits
+     * before wait4(), so deferring the close to reap deadlocks it. For a
+     * CLONE_FILES thread this only drops its share; the last user closes. */
+    fs64_task_cleanup(me);
     robust_release(&word);
     clear_tid_word(&word);
     console_hangup(leader);
@@ -863,8 +868,8 @@ regs64_t *sched64_exit(regs64_t *frame) {
  * the process with it. Peers are marked DONE under the scheduler lock and
  * never run again (the scan only picks READY/RUNNING tasks), and a peer on
  * another CPU is told to reschedule so it does not run until its next timer
- * tick. Nothing is freed here — the space is still shared and reaping stays
- * the single cleanup point — so a peer that is reaped later sees its normal
+ * tick. Nothing is freed here â€” the space is still shared and reaping stays
+ * the single cleanup point â€” so a peer that is reaped later sees its normal
  * state. The caller then exits through the ordinary path with the same
  * status. */
 static regs64_t *end_group(regs64_t *frame, u32 signal, u64 status,
@@ -895,6 +900,15 @@ static regs64_t *end_group(regs64_t *frame, u32 signal, u64 status,
     own = finish_locked(me, signal, frame->rdi);
     if (tasks[me].sid == (u32)me + 1u) leader = 1;
     spin64_unlock(&sched_lock, flags);
+
+    /* Every ended task drops its descriptor claim now, for the same reason
+     * exit() does: a reader blocked on a pipe this process wrote must see
+     * EOF before any wait4() can reap the zombie. With CLONE_FILES the
+     * handover in fs64_task_cleanup runs once per finished thread and the
+     * last one closes the shared table. */
+    for (int i = 0; i < count; i++)
+        fs64_task_cleanup(words[i].id);
+    fs64_task_cleanup(me);
 
     /* The peers' words are cleared first: each belongs to a thread that is
      * already DONE, so a joiner may reap it while the caller finishes. The
@@ -1420,7 +1434,7 @@ static int exit_keep(u64 virt, void *ctx) {
 /* Drop this task's claim on the address space. The last user frees the
  * frames (borrowed shared pages survive) and the page tables. If the owner
  * dies while a thread still runs, the mapping records and the bump pointer
- * move to that thread, so a later munmap — or the final exit — still sees
+ * move to that thread, so a later munmap â€” or the final exit â€” still sees
  * them, and no frame is leaked or freed twice. */
 static void space_detach(int id) {
     int owner = as_owner(id);
@@ -1621,8 +1635,8 @@ regs64_t *sched64_fork(regs64_t *frame, u64 flags, u64 child_tid) {
 }
 
 /* clone() with CLONE_VM: a second task in the same address space. Nothing
- * is copied — not the page tables, not the mapping records, not the bump
- * pointer — so a store in either task is visible to the other, which is what
+ * is copied â€” not the page tables, not the mapping records, not the bump
+ * pointer â€” so a store in either task is visible to the other, which is what
  * makes this a thread instead of a process. The child resumes at the same
  * RIP as the caller (right after the syscall) with RAX=0 and the caller's
  * requested stack. CLONE_SETTLS gives it its own FS base, which is what a

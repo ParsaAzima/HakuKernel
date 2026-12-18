@@ -84,6 +84,15 @@ typedef signed long long s64;
 #define K64_LEGACY_IMAGE_MIN 0x00400000ull
 #define K64_LEGACY_IMAGE_MAX 0x00800000ull
 
+/* True for every address ring 3 may legitimately touch: the per-process
+ * user half plus the legacy image window static ET_EXEC binaries load at.
+ * Syscall pointer validation must use this same rule as the page-table
+ * walker; checking only K64_USER_BASE rejects a static busybox's .bss
+ * buffers (stdio, TLS) even though they are mapped as user pages. */
+#define K64_USER_ADDRESS(virt)                                              \
+    (((virt) >= K64_USER_BASE && (virt) < K64_USER_END) ||                  \
+     ((virt) >= K64_LEGACY_IMAGE_MIN && (virt) < K64_LEGACY_IMAGE_MAX))
+
 /* Physical layout this stage reserves (all identity mapped, so a plain
  * pointer works):
  *   0x000000-0x200000  firmware, stage1/stage2, E820 and VBE handover,
@@ -203,6 +212,7 @@ typedef signed long long s64;
 #define K64_SYS_GETPID        39u
 #define K64_SYS_CLONE         56u
 #define K64_SYS_FORK          57u
+#define K64_SYS_VFORK         58u
 #define K64_SYS_EXECVE        59u
 #define K64_SYS_EXIT          60u
 #define K64_SYS_WAIT4         61u
@@ -259,6 +269,8 @@ typedef signed long long s64;
 #define K64_SYS_RENAME        82u
 #define K64_SYS_RMDIR         84u
 #define K64_SYS_UNLINK        87u
+#define K64_SYS_SYMLINK       88u
+#define K64_SYS_READLINK      89u
 #define K64_SYS_CHMOD         90u
 #define K64_SYS_FCHMOD        91u
 #define K64_SYS_CHOWN         92u
@@ -298,6 +310,8 @@ typedef signed long long s64;
 #define K64_SYS_NEWFSTATAT    262u
 #define K64_SYS_UNLINKAT      263u
 #define K64_SYS_RENAMEAT      264u
+#define K64_SYS_SYMLINKAT     266u
+#define K64_SYS_READLINKAT    267u
 #define K64_SYS_FCHMODAT      268u
 #define K64_SYS_FACCESSAT     269u
 #define K64_SYS_PSELECT6      270u
@@ -321,7 +335,8 @@ typedef signed long long s64;
 #define K64_SYS_LISTEN         50u
 
 /* *at flags. Haku has no symbolic links, so NOFOLLOW is accepted and
- * ignored; EMPTY_PATH makes an empty path mean "the dirfd itself". */
+ * RAM-root symlinks; NOFOLLOW makes stat/lstat/statx report the link
+ * itself; EMPTY_PATH makes an empty path mean "the dirfd itself". */
 #define K64_AT_SYMLINK_NOFOLLOW 0x100u
 #define K64_AT_REMOVEDIR        0x200u
 #define K64_AT_EMPTY_PATH       0x1000u
@@ -800,6 +815,9 @@ void console64_reclaim(void);
  * paints the screen, latched or not; the console write path and the line
  * discipline's echo use it. */
 void console64_user_putc(char c);
+/* SGR colour self-test (console64.c): drives colour sequences through the
+ * escape filter and checks the palette state. Returns 1 on success. */
+int console64_ansi_self_test(void);
 /* Text cursor of the active backend, 1-based row and column. */
 void console64_user_cursor(u32 *row, u32 *col);
 /* Move that cursor up `rows` rows, or set its 0-based column. Used by the
@@ -1327,7 +1345,16 @@ void fs64_task_cleanup(int task);
 #define FS64_KIND_DIR    1
 #define FS64_KIND_CHAR   2
 #define FS64_KIND_FIFO   3
+#define FS64_KIND_LINK   4
 int fs64_stat_path(const char *path, u64 *size, u32 *ino, int *kind);
+/* The same lookup without expanding a final symlink, for lstat/readlink. */
+int fs64_lstat_path(const char *path, u64 *size, u32 *ino, int *kind);
+/* Expand a final symlink through the mount table, up to eight hops. Writes a
+ * canonical absolute path to `out` and returns 0, or a negative errno. A path
+ * that is not a link is copied unchanged. */
+int fs64_resolve_links(const char *path, char out[K64_FS_PATH_MAX + 1]);
+int fs64_symlink(const char *target, const char *path);
+int fs64_readlink(const char *path, char *buffer, u32 size, u32 *out_length);
 int fs64_stat_fd(int task, int fd, u64 *size, u32 *ino, int *kind);
 int fs64_unlink(const char *path);
 int fs64_rename(const char *oldpath, const char *newpath);

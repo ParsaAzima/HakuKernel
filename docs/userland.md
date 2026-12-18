@@ -210,13 +210,22 @@ image, which is regenerated on every build.
 1 with a 20-page user stack, which is what musl's `ash` needs for its 64 KiB
 startup probe. The same console line discipline and PS/2 keyboard driver are
 live, so `sh -i` gets a controlling terminal, a foreground process group and
-a working `|` pipeline. Because the x64 RAM filesystem has no symlinks, the
-shell sets `PATH=/disk` and calls applets as `busybox <applet>`; the check
-covers the PATH lookup, `cat`, `ls`, `ps`, job control and the pipeline, and
-prints `X64 SHELL CHECK PASSED`. The `uname` applet and a full `/proc` listing
-are not asserted on this port: `uname` returns the x64 boot banner but the
-musl applet prints nothing here, and `ps` reports a bad address for its
-`/proc` scan. Those gaps are limitations of the port, not of the shell.
+a working `|` pipeline. The x64 RAM root supports symlinks now (the same
+design as the 32-bit VFS: link nodes in ramfs64, an eight-hop resolver in
+`fs64_resolve_links` that follows absolute targets across mount points,
+`symlink`/`readlink` syscalls 88/89 and `lstat` reporting `S_IFLNK`), so the
+shell seeds the identical applet layout: `/bin/busybox -> /disk/BUSYBOX` in
+the initramfs, `busybox --install -s /bin` at boot, and `PATH=/bin:/disk`.
+Applets are called by their bare names (`ls`, `cat`, `uname`, `ps`, `sh`);
+the check covers the PATH lookup, `$(uname -n)` through command
+substitution, the applet count, `cat`, `ls`, `ps`, job control and the
+pipeline, and prints `X64 SHELL CHECK PASSED`. Regular files on this port
+report mode `0755`, like the 32-bit VFS, because neither FAT12 nor the RAM
+root has an execute bit and a shell must be able to `exec` a `$PATH`
+candidate; `access(X_OK)` accepts them for the same reason. `vfork` (58) is
+a copy-on-write fork, and a process closes its descriptors when it exits
+rather than when it is reaped, so a parent reading a child's pipe to EOF
+(ash command substitution) cannot deadlock.
 
 `python build.py probe --init=ELF --expect=MARKER` likewise defaults to the
 64-bit image, seeding the external ELF as `/INIT.ELF`; `--arch=i386` keeps

@@ -8,8 +8,9 @@
  * The archive is read through fs64_lookup()/fs64_read() and each entry is
  * written with fs64_open_fd()/fs64_write()/fs64_fd_close(), so the unpacker
  * exercises the normal VFS path rather than reaching into ramfs64 internals.
- * Only regular files and directories are supported; this port has no symlink
- * syscalls, and character devices come from /dev instead of the archive.
+ * Regular files, directories and symlinks are supported (a symlink entry's
+ * payload is its target, as in every newc archive); character devices come
+ * from /dev instead of the archive.
  */
 #include "initramfs64.h"
 #include "haku/abi.h"
@@ -132,6 +133,7 @@ static int unpack(const u8 *archive, u32 size) {
     u32 offset = 0;
     u32 entries = 0;
     u32 files = 0;
+    u32 links = 0;
     u32 bytes = 0;
 
     if (!archive || size < CPIO_HEADER_SIZE) return -(int)HAKU_EINVAL;
@@ -176,6 +178,19 @@ static int unpack(const u8 *archive, u32 size) {
                     kind != FS64_KIND_DIR)
                     return -(int)HAKU_EIO;
             }
+        } else if ((header.mode & HAKU_S_IFMT) == HAKU_S_IFLNK) {
+            char target[K64_FS_PATH_MAX + 1];
+
+            if (header.filesize == 0 ||
+                header.filesize > K64_FS_PATH_MAX - 1u)
+                return -(int)HAKU_EINVAL;
+            memcpy(target, data, header.filesize);
+            target[header.filesize] = 0;
+            make_parents(path);
+            if (fs64_symlink(target, path) != 0)
+                return -(int)HAKU_EIO;
+            links++;
+            bytes += header.filesize;
         } else if ((header.mode & HAKU_S_IFMT) == HAKU_S_IFREG) {
             make_parents(path);
             if (write_file(path, data, header.filesize) != 0)
@@ -191,6 +206,8 @@ static int unpack(const u8 *archive, u32 size) {
     k64_dec(entries);
     k64_puts(" files=");
     k64_dec(files);
+    k64_puts(" links=");
+    k64_dec(links);
     k64_puts(" bytes=");
     k64_dec(bytes);
     k64_puts("\r\n");
